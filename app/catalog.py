@@ -281,7 +281,7 @@ def _metadata(folder, inventory):
         if relative.startswith("live/") and extension in (".mov", ".mp4"):
             kind = "live"
             poster = next((str(Path(relative).with_suffix(ext)).replace("\\", "/")
-                           for ext in (".jpeg", ".jpg", ".webp", ".png")
+                           for ext in (".jpeg", ".jpg", ".webp", ".png", ".gif")
                            if str(Path(relative).with_suffix(ext)).replace("\\", "/") in available), None)
         elif extension in _VIDEOS:
             kind = "video"
@@ -821,10 +821,7 @@ def get_entry(entry_id, *, database=None):
                           **({"live": True} if a["kind"] == "live" else {}),
                           **({"poster": a["poster_rel"]} if a["poster_rel"] else {})}
                          for kind in ("image", "live", "video") for a in assets if a["kind"] == kind]
-    if isinstance(media_order, list) and len(media_order) == len(result["gallery"]) and all(isinstance(rel, str) for rel in media_order):
-        items = {item["rel"]: item for item in result["gallery"]}
-        if set(media_order) == items.keys():
-            result["gallery"] = [items[rel] for rel in media_order]
+    result["gallery"] = archive.ordered_gallery(result["gallery"], media_order)
     result["cover_candidates"] = _candidates(assets)
     return result
 

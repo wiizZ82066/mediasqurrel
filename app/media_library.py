@@ -4,7 +4,7 @@
   <root>/<作者>/<日期目录>/
       context.md      元数据
       photo/img*.jpg  微博普通图片
-      live/live*.mov|.jpg  微博 Live 图（jpg 为封面）
+      live/live*  微博或抖音 Live 图（同名视频与封面）
       <videoid>.mp4   抖音视频（可含 {id}_cover.jpg 官方封面）
 
 封面策略（"最佳图"算法 _pick_best_cover）:
@@ -20,7 +20,7 @@ import re
 from typing import Optional
 import threading
 
-from . import config
+from . import archive, config
 
 # 跳过的目录（非存档内容）
 _SKIP_DIRS = {
@@ -245,10 +245,10 @@ def _scan_entry(path: str) -> Optional[dict]:
                 for f in sorted(os.listdir(full)):
                     low = f.lower()
                     fp = os.path.join(full, f)
-                    if low.endswith(".mov"):
+                    if low.endswith((".mov", ".mp4")):
                         live_movs.append(f"live/{f}")
                         total_size += os.path.getsize(fp)
-                    elif low.endswith((".jpg", ".jpeg")):
+                    elif low.endswith((".jpg", ".jpeg", ".webp", ".png", ".gif")):
                         live_covers.append(f"live/{f}")
                         total_size += os.path.getsize(fp)
             continue
@@ -266,6 +266,13 @@ def _scan_entry(path: str) -> Optional[dict]:
                 normal_photos.append(name)
             total_size += os.path.getsize(full)
 
+    marker = (archive.read_manifest(path) or {}) if live_movs else {}
+    if marker.get('platform') == 'douyin' and marker.get('status') == 'complete' and isinstance(marker.get('files'), list):
+        declared = {item.get('path') for item in marker['files'] if isinstance(item, dict)}
+        # A repaired album may still contain its original, poster-only download.
+        normal_photos = [rel for rel in normal_photos if rel in declared]
+        live_movs = [rel for rel in live_movs if rel in declared]
+        live_covers = [rel for rel in live_covers if rel in declared]
     if not (normal_photos or live_movs or videos):
         # 纯文字微博（只有 context.md 无媒体）：也算有效条目
         # 否则本地索引缺位 -> 订阅扫描反复重新下载（死循环）
@@ -348,7 +355,7 @@ def _scan_entry(path: str) -> Optional[dict]:
         "cover": cover,
         "cover_type": cover_type,
         "cover_face": cover_face,
-        "gallery": gallery,
+        "gallery": archive.ordered_gallery(gallery, marker.get('media_order')),
         # live 封面 -> mov 的映射（前端悬停播放用）: {"live/xx.jpg": "live/xx.mov"}
         "live_map": {v: k for k, v in live_poster.items()},
         "size": total_size,

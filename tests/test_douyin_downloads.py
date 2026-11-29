@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image
 
 import douyin_downloader as downloader
-from app import archive
+from app import archive, catalog, db, media_library
 from app.douyin_content import (album_images, clean_play_url, content_id, image_source_urls,
                                is_album, video_source_urls)
 from app.platform_errors import PlatformAccessError
@@ -87,6 +88,72 @@ class DouyinAlbumTests(unittest.TestCase):
         self.assertEqual(archive.read_manifest(folder)['entry_id'], identity)
         self.assertEqual(sorted(path.name for path in (folder / 'photo').iterdir()), ['img0001.png', 'img0002.webp'])
         self.assertEqual(archive.entry_status(folder, verify_files=True), 'complete')
+
+    def test_live_album_repairs_poster_only_entry_and_preserves_mixed_slide_order(self):
+        import imageio_ffmpeg
+        sample = self.root / 'sample.mp4'
+        subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=32x24:rate=8', '-t', '1', '-c:v', 'libx264', '-threads', '1',
+                        str(sample)], check=True, timeout=20)
+        single_frame = self.root / 'single-frame.mp4'
+        subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-i', str(sample),
+                        '-frames:v', '1', '-c', 'copy', str(single_frame)], check=True, timeout=20)
+        still = {'url_list': ['https://media.invalid/poster']}
+        post = self.post([still, still, still])
+        with patch.object(downloader.urllib.request, 'urlopen', side_effect=lambda *a, **kw: Response(picture('WEBP'))):
+            folder = Path(downloader.save_content(post, str(self.root)))
+        previous = archive.read_manifest(folder)
+        database = self.root / 'catalog.db'
+        db.migrate(database)
+        root = catalog.register_root(str(self.root), database=database)
+        relative = folder.relative_to(self.root).as_posix()
+        catalog.scan_entry(root['id'], relative, database=database)
+        card = catalog.find_entry(root['id'], relative, database=database)
+
+        # Streamed web data and the detail API use different shapes for a slide's own video.
+        post['images'] = [dict(still, livePhotoType=1, video={'playAddr': [{'src':'https://media.invalid/bad'},
+                          {'src':'https://media.invalid/motion'}]}), still,
+                          dict(still, video={'play_addr': {'url_list':['https://media.invalid/motion']}})]
+        post['video'] = {'play_addr': {'url_list':['https://media.invalid/album-audio']}}
+        normalized = detail_from_scripts([json.dumps(post)], post['aweme_id'])
+        bodies = {'poster':picture('WEBP'), 'bad':single_frame.read_bytes(), 'motion':sample.read_bytes()}
+        with patch.object(downloader.urllib.request, 'urlopen',
+                          side_effect=lambda req, **kw: Response(bodies[req.full_url.rsplit('/',1)[1]])):
+            self.assertEqual(downloader.save_content(normalized, str(self.root)), str(folder))
+        order = ['live/live0001.mp4', 'photo/img0002.webp', 'live/live0003.mp4']
+        marker = archive.read_manifest(folder)
+        self.assertEqual((marker['entry_id'], marker['media_order']), (previous['entry_id'], order))
+        self.assertEqual((folder / order[0]).read_bytes(), sample.read_bytes())
+        self.assertEqual(archive.entry_status(folder, verify_files=True), 'complete')
+        self.assertEqual({f['path'] for f in marker['files']},
+                         set(order) | {'context.md','live/live0001.webp','live/live0003.webp'})
+        catalog.scan_entry(root['id'], relative, database=database)
+        detail = catalog.get_entry(card['id'], database=database)
+        self.assertEqual([item['rel'] for item in detail['gallery']], order)
+        self.assertEqual(detail['live_map'], {'live/live0001.webp':order[0], 'live/live0003.webp':order[2]})
+        self.assertEqual((detail['photo_count'], detail['live_count']), (1, 2))
+        with patch.object(media_library, '_pick_best_cover', return_value=('live/live0001.webp', None, 'live')):
+            legacy = media_library._scan_entry(str(folder))
+        self.assertEqual([item['rel'] for item in legacy['gallery']], order)
+        with patch.object(downloader, '_transfer', side_effect=AssertionError('complete pair fetched again')):
+            downloader.save_content(normalized, str(self.root))
+            downloader.save_content(self.post([still, still, still]), str(self.root))
+        self.assertEqual(archive.read_manifest(folder)['attempt'], marker['attempt'])
+
+    def test_declared_live_without_a_working_clip_never_completes_as_a_still(self):
+        still = {'url_list':['https://media.invalid/poster'], 'live_photo_type':1}
+        with patch.object(downloader.urllib.request, 'urlopen') as fetch:
+            with self.assertRaisesRegex(ValueError, '动态视频地址'):
+                downloader.save_content(self.post([still]), str(self.root))
+            fetch.assert_not_called()
+        folder = next((self.root / 'Fixture').iterdir())
+        self.assertEqual(archive.entry_status(folder), 'partial')
+        still['video'] = {'play_addr': {'url_list':['https://media.invalid/error']}}
+        with patch.object(downloader.urllib.request, 'urlopen', side_effect=[Response(picture()),Response(b'<html>error</html>')]):
+            with self.assertRaisesRegex(RuntimeError, '未完成'):
+                downloader.save_content(self.post([still]), str(self.root))
+        self.assertEqual(archive.entry_status(folder), 'partial')
+        self.assertFalse(list(folder.rglob('*.mp4')) or list(folder.rglob('*.part')))
 
     def test_daily_album_preserves_images_text_and_story_type(self):
         post = self.post([{'url_list': ['https://media.invalid/daily-image']}])
@@ -203,6 +270,7 @@ class DouyinLinkTests(unittest.TestCase):
             album_images({'images': [image, None]})
 
     def test_note_video_and_modal_links_are_canonical_without_network(self):
+        self.assertEqual(downloader.extract_douyin_url(r'分享 https\://v.douyin.com/example/'), 'https://v.douyin.com/example/')
         for url, expected in (('https://www.douyin.com/note/123?x=1', 'note/123'),
                               ('https://www.douyin.com/slides/123', 'note/123'),
                               ('https://www.douyin.com/video/234', 'video/234'),

@@ -319,7 +319,8 @@ class DouyinStoryTests(unittest.TestCase):
     def test_daily_uses_existing_archive_and_deduplication(self):
         with patch.object(story, '_request', return_value=payload()):
             detail = story.fetch_story_detail('123', '456')
-        def transfer(url, path, progress=None):
+        def transfer(url, path, progress=None, *, minimum_frames=1):
+            self.assertEqual(minimum_frames, 1)
             Path(path).write_bytes(b'fixture-media')
             return 13
         with patch.object(downloader, 'download', side_effect=transfer) as download:

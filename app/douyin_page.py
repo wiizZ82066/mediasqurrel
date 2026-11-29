@@ -8,19 +8,11 @@ import json
 import re
 from urllib.parse import unquote
 
-from .douyin_content import image_source_urls, media_urls
+from .douyin_content import image_motion_sources, image_source_urls, video_address_urls
 from .platform_errors import PlatformAccessError
 
 _LIMIT = 8 * 1024 * 1024
 _FLIGHT = 'self.__pace_f.push('
-
-
-def _urls(value):
-    if isinstance(value, str):
-        value = [value]
-    if isinstance(value, dict):
-        value = value.get('url_list') or value.get('urlList')
-    return media_urls({'url_list': value})
 
 
 def _normalize(value, identity):
@@ -52,15 +44,21 @@ def _normalize(value, identity):
                 result['images'].append({})
                 continue
             preferred, fallback = image_source_urls(image)
-            result['images'].append({'url_list': preferred, 'download_url_list': fallback})
+            slot = {'url_list': preferred, 'download_url_list': fallback}
+            motion = image_motion_sources(image)
+            if motion is not None:
+                play, download = motion
+                slot.update(live_photo_type=1, video={'play_addr': {'url_list': play},
+                                                     'download_addr': {'url_list': download}})
+            result['images'].append(slot)
     video = value.get('video')
     if isinstance(video, dict):
         result['video'] = {
-            'play_addr_h264': {'url_list': _urls(video.get('play_addr_h264', video.get('playAddrH264')))},
-            'play_addr': {'url_list': _urls(video.get('play_addr', video.get('playAddr')))},
-            'download_addr': {'url_list': _urls(video.get('download_addr', video.get('downloadAddr')))},
-            'origin_cover': {'url_list': _urls(video.get('origin_cover', video.get('originCoverUrlList')))},
-            'cover': {'url_list': _urls(video.get('coverUrlList', video.get('cover')))}}
+            'play_addr_h264': {'url_list': video_address_urls(video.get('play_addr_h264', video.get('playAddrH264')))},
+            'play_addr': {'url_list': video_address_urls(video.get('play_addr', video.get('playAddr')))},
+            'download_addr': {'url_list': video_address_urls(video.get('download_addr', video.get('downloadAddr')))},
+            'origin_cover': {'url_list': video_address_urls(video.get('origin_cover', video.get('originCoverUrlList')))},
+            'cover': {'url_list': video_address_urls(video.get('coverUrlList', video.get('cover')))}}
     if not isinstance(result['desc'], str) or not ('video' in result or 'images' in result):
         return None
     return result

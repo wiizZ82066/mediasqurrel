@@ -3,12 +3,12 @@
   "name": "抖音下载器",
   "icon": "🎵",
   "script": "douyin_downloader.py",
-  "description": "粘贴分享文案或作品链接，下载视频、图集与正文；日常视频与图集为实验支持",
+  "description": "下载视频、图集与正文。图集中的 Live 图保留封面和动态视频。日常视频与图集为实验支持。",
   "capabilities": {
     "download": true,
     "search": true,
     "subscription": true,
-    "media_types": ["image", "video"],
+    "media_types": ["image", "video", "live"],
     "detail_transports": ["browser", "cli_optional"]
   },
   "params": [
@@ -19,7 +19,7 @@
       "required": true,
       "positional": true,
       "placeholder": "例如：3.30 复制打开抖音，看看【xx的作品】... https://v.douyin.com/xxxx/",
-      "help": "支持分享文案、短链、/video/{id} 视频及 /note/{id} 图集；日常视频与图集为实验支持，需在订阅页登录抖音后使用手机 App 分享链接，接口仍可能读取失败"
+      "help": "支持分享文案、短链、/video/{id} 视频及 /note/{id} 图集。日常作品请在设置中登录抖音后使用手机 App 分享链接，接口仍可能读取失败。"
     },
     {
       "name": "out",

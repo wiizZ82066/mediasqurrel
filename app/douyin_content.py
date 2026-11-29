@@ -105,23 +105,51 @@ def clean_play_url(url):
     return urlunsplit(parts._replace(path=parts.path.replace('/playwm', '/play'), query='&'.join(query)))
 
 
+def video_address_urls(value):
+    """Web pages use [{src: ...}], while detail responses use {url_list: [...]}."""
+    if isinstance(value, dict):
+        value = value.get('url_list') or value.get('urlList') or value.get('src')
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return media_urls({'url_list': [item.get('src') if isinstance(item, dict) else item for item in value]})
+
+
 def video_source_urls(video):
     """Prefer playable streams, never rank the watermarked download by filesize."""
     preferred, fallback = [], []
-    addresses = [video.get('play_addr_h264'), video.get('play_addr')]
-    for rate in video.get('bit_rate') or []:
-        if isinstance(rate, dict) and not rate.get('is_h265'):
-            addresses.append(rate.get('play_addr'))
+    addresses = [video.get('play_addr_h264'), video.get('playAddrH264'), video.get('play_addr'), video.get('playAddr')]
+    for rate in video.get('bit_rate') or video.get('bitRateList') or []:
+        if isinstance(rate, dict) and not (rate.get('is_h265') or rate.get('isH265')):
+            addresses.append(rate.get('play_addr') or rate.get('playAddr'))
+    addresses.append(video.get('playApi'))
     for address in addresses:
-        for url in media_urls(address):
+        for url in video_address_urls(address):
             cleaned = clean_play_url(url)
             preferred.append(cleaned)
             if cleaned != url:
                 fallback.append(url)
     # A download address can be watermarked even when it is larger than playback.
-    fallback.extend(media_urls(video.get('download_addr')))
+    fallback.extend(video_address_urls(video.get('download_addr') or video.get('downloadAddr')))
     preferred = list(dict.fromkeys(preferred))
     return preferred, [url for url in dict.fromkeys(fallback) if url not in preferred]
+
+
+def image_motion_sources(image):
+    """None means a still; a declared Live without URLs must remain incomplete."""
+    if not isinstance(image, dict):
+        return None
+    video = image.get('video')
+    if isinstance(video, dict):
+        sources = video_source_urls(video)
+        duration = video.get('duration')
+        if any(sources) or video.get('vid') not in (None, '', 0, '0') or (isinstance(duration, (int, float)) and duration > 0):
+            return sources
+    flag = image.get('live_photo_type') or image.get('livePhotoType')
+    if flag is True or re.fullmatch(r'0*[1-9][0-9]*', str(flag)):
+        return [], []
+    return None
 
 
 def album_images(post):

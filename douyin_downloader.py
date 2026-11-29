@@ -5,7 +5,7 @@
 
 流程:
     1. 打开作品页，读取匹配作品的详情接口或公开的页面数据
-    2. 视频保存 mp4 和官方封面，图集按顺序保存实际格式的图片
+    2. 视频保存 mp4 和官方封面，图集按原帖顺序保存图片及 Live 图的封面和动态片段
     3. 在独立作品目录生成 context.md 与完整性清单 entry.json
 
 -o/--out 不传时使用配置中的独立媒体库根目录。
@@ -32,7 +32,7 @@ import requests
 from app.progress import DownloadProgress
 from app import config
 from app.archive import atomic_output, atomic_write_text, begin_entry
-from app.douyin_content import (album_images, content_id, image_source_urls, is_album,
+from app.douyin_content import (album_images, content_id, image_motion_sources, image_source_urls, is_album,
                                is_douyin_url, media_urls, source_url, video_source_urls)
 from app.platform_errors import PlatformAccessError
 from app.douyin_page import detail_from_scripts
@@ -72,11 +72,12 @@ def sanitize(s: str) -> str:
 
 
 _URL_RE = re.compile(r"https?://[A-Za-z0-9./?=&_%:@+~#-]+")
+_IMAGE_SUFFIXES = ('.jpg', '.png', '.webp', '.gif')
 
 
 def extract_douyin_url(text: str) -> str | None:
     """从分享文案里提取第一个抖音链接。"""
-    for u in _URL_RE.findall(text):
+    for u in _URL_RE.findall(text.replace(r'\://', '://')):
         candidate = u.rstrip(".,;:!?。，；：！？")
         if is_douyin_url(candidate):
             return candidate
@@ -289,28 +290,42 @@ def fetch_aweme_detail(url: str, *, author_uid: str = '') -> dict:
     raise last_err from None
 
 
-def download(url: str, dest: str, progress=None) -> int:
+def download(url: str, dest: str, progress=None, *, minimum_frames=1) -> int:
     attempts = 1 + max(0, min(5, int(os.environ.get('MS_DOWNLOAD_RETRIES', '2'))))
     for attempt in range(attempts):
         try:
-            return _download_once(url, dest, progress)
+            return _download_once(url, dest, progress, minimum_frames)
         except Exception:
             if attempt == attempts - 1:
                 raise
             time.sleep(min(attempt + 1, 3))
 
 
-def _download_once(url: str, dest: str, progress=None) -> int:
+def download_video(sources, dest, progress, *, minimum_frames=1):
+    preferred, fallback = sources
+    for url in preferred + fallback:
+        try:
+            size = download(url, dest, progress=progress, minimum_frames=minimum_frames)
+        except Exception:
+            print('视频地址不可用，尝试下一个地址', flush=True)
+            continue
+        if url in fallback:
+            print('无水印播放源不可用，已使用普通下载源（可能含水印）', flush=True)
+        return size
+    raise RuntimeError('全部视频直链下载或校验失败，存档保持未完成，可重试')
+
+
+def _download_once(url: str, dest: str, progress=None, minimum_frames=1) -> int:
     with atomic_output(dest) as temporary:
         _transfer(url, temporary, progress)
         if Path(dest).suffix.lower() == '.mp4':
-            _validate_video(temporary)
+            _validate_video(temporary, minimum_frames)
     if progress:
         progress.finish_file()
     return os.path.getsize(dest)
 
 
-def _validate_video(path):
+def _validate_video(path, minimum_frames=1):
     """Reject error pages and unplayable responses before publishing a video."""
     from app.image_processing import cv2
     with open(path, 'rb') as stream:
@@ -319,9 +334,10 @@ def _validate_video(path):
         raise ValueError('视频地址未返回有效 MP4，尝试其他播放源')
     capture = cv2.VideoCapture(str(path))
     try:
-        valid, frame = capture.read()
-        if not valid or frame is None:
-            raise ValueError('视频无法解码，尝试其他播放源')
+        for _ in range(minimum_frames):
+            valid, frame = capture.read()
+            if not valid or frame is None:
+                raise ValueError('可解码视频帧不足，尝试其他播放源')
     finally:
         capture.release()
 
@@ -471,22 +487,11 @@ def save_content(ad: dict, out_root: str) -> str:
     out_path = os.path.join(out_dir, aweme_id + ".mp4")
     files = ["context.md", aweme_id + ".mp4"]
 
-    last_err = None
     cover_urls = list(dict.fromkeys(media_urls(video.get('origin_cover')) + media_urls(video.get('cover'))))
     progress = DownloadProgress(1 + bool(cover_urls))
     print('优先下载平台播放源，避免使用带水印的下载副本', flush=True)
-    for u in urls:
-        try:
-            size = download(u, out_path, progress=progress)
-            if u in fallback_urls:
-                print('无水印播放源不可用，已使用普通下载源（可能含水印）', flush=True)
-            print("下载完成:", out_path, f"({size} bytes)")
-            break
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            print("视频地址不可用，尝试下一个地址")
-    else:
-        raise RuntimeError("全部视频直链下载失败") from None
+    size = download_video((preferred_urls, fallback_urls), out_path, progress)
+    print("下载完成:", out_path, f"({size} bytes)")
 
     # 下载官方封面（origin_cover 优先，比抽帧质量高；供媒体库卡片使用）
     if cover_urls:
@@ -497,8 +502,7 @@ def save_content(ad: dict, out_root: str) -> str:
                 print("官方封面已保存:", cover_path)
                 files.append(aweme_id + "_cover.jpg")
                 break
-            except Exception as e:  # noqa: BLE001
-                last_err = e
+            except Exception:
                 print("封面地址不可用，尝试下一个地址")
         else:
             raise RuntimeError("官方封面下载失败，存档保持未完成，可重试") from None
@@ -533,11 +537,27 @@ def _save_album(ad, out_root):
     created = ad.get('create_time')
     date = time.localtime(created) if created else time.localtime()
     published = time.strftime('%y-%m-%d %H:%M', date) if created else '未知'
+    images = ad.get('images')
+    motions = [image_motion_sources(image) for image in images] if isinstance(images, list) else []
+    stems, clips, poster_groups = [], [], []
+    for index, motion in enumerate(motions, 1):
+        live_stem = f'live/live{index:04d}'
+        still_stem = f'photo/img{index:04d}'
+        if motion is not None:
+            stems.append(live_stem)
+            clips.append(live_stem + '.mp4')
+            poster_groups.append([live_stem + ext for ext in _IMAGE_SUFFIXES])
+        else:
+            stems.append(still_stem)
+            # A less detailed response must also accept an already verified Live for this slot.
+            poster_groups.append([path + ext for path in (still_stem, live_stem) for ext in _IMAGE_SUFFIXES])
     archive = begin_entry(out_root, sanitize(nickname), time.strftime('%Y-%m-%d-%H-%M', date),
-                          'douyin', identity, canonical)
+                          'douyin', identity, canonical, required_files=clips, required_file_groups=poster_groups)
     folder = Path(archive.folder)
     print('保存目录:', archive.folder, flush=True)
     if archive.existing_complete:
+        if not motions:
+            raise ValueError('图集没有返回图片列表，无法核对已存媒体')
         print('此内容已有完整存档，已校验文件清单')
         return archive.folder
     text = str(ad.get('desc') or '').strip()
@@ -553,22 +573,41 @@ def _save_album(ad, out_root):
                f'- **视频标题**: {title}\n')
     atomic_write_text(folder / 'context.md', context)
     candidates = album_images(ad)  # Missing one image is an error, never silently skip.
-    progress = DownloadProgress(len(candidates))
+    for index, motion in enumerate(motions, 1):
+        if motion is not None and not any(motion):
+            raise ValueError(f'图集第 {index} 张是 Live 图，但没有返回动态视频地址，存档未完成')
+    progress = DownloadProgress(len(candidates) + len(clips))
     files = ['context.md']
+    posters, gallery = [], []
     for index, urls in enumerate(candidates, 1):
-        _, fallback_urls = image_source_urls(ad['images'][index - 1])
-        image = download_image(urls, folder / 'photo' / f'img{index:04d}', progress,
-                               fallback_urls=fallback_urls)
+        stem, motion = stems[index - 1], motions[index - 1]
+        base = folder / stem
+        if base.parent.resolve() != base.parent:
+            raise ValueError('图集媒体目录不能指向其他位置')
+        _, fallback_urls = image_source_urls(images[index - 1])
+        image = download_image(urls, base, progress, fallback_urls=fallback_urls)
         relative = image.relative_to(folder).as_posix()
+        posters.append(relative)
         files.append(relative)
+        if motion is not None:
+            clip = stem + '.mp4'
+            download_video(motion, folder / clip, progress, minimum_frames=2)
+            files.append(clip)
+            gallery.append(clip)
+        else:
+            gallery.append(relative)
         print(f'图集图片 {index}/{len(candidates)} 已保存: {relative}', flush=True)
         # On a retry a CDN may serve a different image format. Remove only this
         # slot's older generated variants after its replacement is verified.
-        for ext in ('.jpg', '.png', '.webp', '.gif'):
+        for ext in _IMAGE_SUFFIXES:
             old = image.with_suffix(ext)
             if old != image:
                 old.unlink(missing_ok=True)
-        atomic_write_text(folder / 'context.md', context + '- **图片文件**: ' + ', '.join(files[1:]) + '\n')
+        atomic_write_text(folder / 'context.md', context + '- **图片文件**: ' + ', '.join(posters) + '\n')
+    if clips:
+        atomic_write_text(folder / 'context.md', context + '- **图片文件**: ' + ', '.join(posters)
+                          + '\n- **Live 图视频**: ' + ', '.join(clips) + '\n')
+    archive.marker['media_order'] = gallery
     progress.stage('正在保存正文与整理文件…')
     archive.complete(files)
     return archive.folder

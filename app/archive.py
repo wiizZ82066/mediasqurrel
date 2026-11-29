@@ -109,6 +109,15 @@ def entry_status(folder: str | Path, *, verify_files: bool = False) -> str:
     return "complete"
 
 
+def ordered_gallery(gallery, media_order):
+    """Use the post's presentation order only when it names the complete gallery."""
+    if isinstance(media_order, list) and len(media_order) == len(gallery) and all(isinstance(rel, str) for rel in media_order):
+        by_path = {item['rel']: item for item in gallery}
+        if set(media_order) == by_path.keys():
+            return [by_path[rel] for rel in media_order]
+    return gallery
+
+
 class ArchiveEntry:
     def __init__(self, folder: Path, marker: dict, existing_complete: bool):
         self.folder = str(folder)

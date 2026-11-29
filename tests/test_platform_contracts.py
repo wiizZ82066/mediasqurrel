@@ -64,14 +64,14 @@ class ManifestCapabilityTests(unittest.TestCase):
         script_registry.reload()
         first = script_registry.get('douyin')
         self.assertTrue(first['capabilities']['subscription'])
-        self.assertEqual(first['capabilities']['media_types'], ['image', 'video'])
+        self.assertEqual(first['capabilities']['media_types'], ['image', 'video', 'live'])
         first['capabilities']['media_types'].clear()
         first['params'][0]['name'] = 'changed'
         second = next(item for item in script_registry.all_scripts() if item['id'] == 'douyin')
-        self.assertEqual(second['capabilities']['media_types'], ['image', 'video'])
+        self.assertEqual(second['capabilities']['media_types'], ['image', 'video', 'live'])
         self.assertEqual(second['params'][0]['name'], 'input')
         second['capabilities']['media_types'].clear()
-        self.assertEqual(script_registry.get('douyin')['capabilities']['media_types'], ['image', 'video'])
+        self.assertEqual(script_registry.get('douyin')['capabilities']['media_types'], ['image', 'video', 'live'])
         self.assertEqual(script_registry.get('weibo')['capabilities']['media_types'], ['image', 'live'])
 
     def test_malformed_capability_values_do_not_advertise_unsupported_behavior(self):

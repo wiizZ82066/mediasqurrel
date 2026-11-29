@@ -49,9 +49,10 @@ function select(id) {
   inputRevision++; clipboardMessage.value = ''
 }
 watch(form, value => { if (selectedId.value) saved.drafts[selectedId.value] = { ...value } }, { deep:true })
+function shareText(value) { return String(value || '').replaceAll('\\://', '://') }
 function detectPlatforms(text) {
   const found = new Set()
-  for (const match of text.matchAll(/https?:\/\/[^\s<>"，。！？]+/gi)) {
+  for (const match of shareText(text).matchAll(/https?:\/\/[^\s<>"，。！？]+/gi)) {
     try {
       const host = new URL(match[0]).hostname.toLowerCase()
       for (const script of scripts.value) if ((script.link_hints || []).some(h => host === h || host.endsWith('.' + h))) found.add(script.id)
@@ -110,6 +111,7 @@ async function submit() {
   submitting.value = true
   try {
     const params = { ...form.value }
+    if (mainParam.value) params[mainParam.value.name] = shareText(params[mainParam.value.name])
     if (selectedId.value === 'weibo') params.url = String(params.url || '').match(/https?:\/\/[^\s<>"，。！？）)]+/i)?.[0] || params.url
     const created = await api.createTask(selectedId.value, params)
     task.value = created; saved.task = created; upsertTaskSummary(created)
