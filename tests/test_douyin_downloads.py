@@ -17,6 +17,7 @@ from app import archive, catalog, db, media_library
 from app.douyin_content import (album_images, clean_play_url, content_id, image_source_urls,
                                is_album, video_source_urls)
 from app.platform_errors import PlatformAccessError
+from app.progress import parse_progress
 from app.douyin_page import detail_from_scripts
 from app.scanners.douyin import parse_page
 
@@ -69,8 +70,15 @@ class DouyinAlbumTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertEqual(max(value['completed'] for value in events), 2)
         self.assertTrue(all(value['total'] == 2 for value in events))
+        self.assertTrue(all(value['author'] == 'Fixture' for value in events))
+        counts = [value['media']['photo']['completed'] for value in events]
+        self.assertEqual(sorted(set(counts)), [0, 1, 2])
+        self.assertEqual(counts, sorted(counts))
         with patch.object(downloader.urllib.request, 'urlopen', side_effect=AssertionError('completed archive fetched again')):
             self.assertEqual(downloader.save_content(self.post(), str(self.root)), str(folder))
+        last = [event for line in self.output.getvalue().splitlines() if (event := parse_progress(line))][-1]
+        self.assertTrue(last['reused'])
+        self.assertNotIn('media', last)
 
     def test_failure_stays_partial_retry_same_identity_and_format_replacement(self):
         post = self.post([{'url_list': ['https://media.invalid/one']}, {'url_list': ['https://media.invalid/two']}])
@@ -117,9 +125,15 @@ class DouyinAlbumTests(unittest.TestCase):
         post['video'] = {'play_addr': {'url_list':['https://media.invalid/album-audio']}}
         normalized = detail_from_scripts([json.dumps(post)], post['aweme_id'])
         bodies = {'poster':picture('WEBP'), 'bad':single_frame.read_bytes(), 'motion':sample.read_bytes()}
+        start = self.output.tell()
         with patch.object(downloader.urllib.request, 'urlopen',
                           side_effect=lambda req, **kw: Response(bodies[req.full_url.rsplit('/',1)[1]])):
             self.assertEqual(downloader.save_content(normalized, str(self.root)), str(folder))
+        progress = [event for line in self.output.getvalue()[start:].splitlines() if (event := parse_progress(line))]
+        self.assertEqual(progress[-1]['media'], {'photo': {'completed': 1, 'total': 1},
+                                                'live': {'completed': 2, 'total': 2}})
+        first_motion = next(event for event in progress if '动态视频' in event['label'])
+        self.assertEqual(first_motion['media']['live']['completed'], 0)
         order = ['live/live0001.mp4', 'photo/img0002.webp', 'live/live0003.mp4']
         marker = archive.read_manifest(folder)
         self.assertEqual((marker['entry_id'], marker['media_order']), (previous['entry_id'], order))

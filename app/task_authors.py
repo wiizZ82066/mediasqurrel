@@ -48,6 +48,7 @@ def enrich(tasks):
             metadata = task.get('metadata') or {}
             sub, live = metadata.get('subscription') or {}, metadata.get('live') or {}
             content = metadata.get('content') or {}
+            progress = task.get('progress') or {}
             row = details[task['id']]
             availability = row['availability']
             published = ((row['sort_at'] if row['date_source'] == 'published' else None) or
@@ -55,9 +56,9 @@ def enrich(tasks):
             entry_meta = json.loads(row['meta_json']) if row['meta_json'] else {}
             platform = row['entry_platform'] or sub.get('platform') or content.get('platform') or ('douyin' if live else task.get('script_id'))
             identity = (row['blogger_id'] or row['live_blogger_id'] or
-                        author_profiles.from_metadata(platform, entry_meta) or content.get('blogger_id') or '')
+                        author_profiles.from_metadata(platform, entry_meta) or content.get('blogger_id') or progress.get('author_id') or '')
             name = ((_name(row['nickname']) if row['nickname'] != row['blogger_id'] else '') or
-                    _name(row['live_author']) or _name(row['linked_author']) or
+                    _name(row['live_author']) or _name(progress.get('author')) or _name(row['linked_author']) or
                     _name(sub.get('author')) or _name(live.get('author')) or _name(content.get('author')))
             title = (_name(row['live_title']) or _name(row['item_title']) or _name(row['text_preview']) or
                      _name(sub.get('title')) or _name((task.get('params') or {}).get('title')) or _name(content.get('title')))

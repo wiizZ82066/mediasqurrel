@@ -194,6 +194,27 @@ class WeiboImageTests(unittest.TestCase):
         self.assertEqual(events[-1]['total'],1)
         self.assertTrue((self.root/result['file']).is_file())
 
+    def test_live_counts_only_after_both_motion_and_cover_are_saved(self):
+        post = dict(username='Example', publish_time='26-10-01', item_id='abc', text='',
+                    normal_imgs=[], live_videos=['https://example.invalid/live'])
+        def cover(_source, path):
+            Path(path).write_bytes(self.reference)
+            return True
+        with patch.dict(os.environ, {'MS_PROGRESS': '1'}), \
+                patch.object(downloader, 'download_file', side_effect=self.transfer(b'motion')), \
+                patch.object(downloader, 'extract_cover_from_mov', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, '下载失败'):
+                downloader.save_content(post, str(self.root))
+        def events():
+            return [json.loads(line[len(PREFIX):]) for line in self.output.getvalue().splitlines()
+                    if line.startswith(PREFIX)]
+        self.assertTrue(all(e['media']['live']['completed'] == 0 for e in events()))
+        with patch.dict(os.environ, {'MS_PROGRESS': '1'}), \
+                patch.object(downloader, 'download_file', side_effect=self.transfer(b'motion')), \
+                patch.object(downloader, 'extract_cover_from_mov', side_effect=cover):
+            downloader.save_content(post, str(self.root))
+        self.assertEqual(events()[-1]['media']['live'], {'completed': 1, 'total': 1})
+
     def test_failed_publication_keeps_original_and_does_not_count_success(self):
         progress = MagicMock()
         publish = downloader._publish_image

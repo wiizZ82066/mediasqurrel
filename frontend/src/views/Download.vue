@@ -6,6 +6,8 @@ import { store, toast, upsertTaskSummary, onTaskEvent } from '../store.js'
 import AppIcon from '../components/AppIcon.vue'
 import PlatformLogo from '../components/PlatformLogo.vue'
 import ActivityProgress from '../components/ActivityProgress.vue'
+import Avatar from '../components/Avatar.vue'
+import { taskAuthor, taskAuthorLabel, taskAuthorAvatar } from '../task-presentation.js'
 const router = useRouter()
 const saved = store.downloadState
 const scripts = ref([])
@@ -39,7 +41,6 @@ const browseDirs = ref([])
 const browseTarget = ref('')
 const browseBusy = ref(false)
 let browseSequence = 0
-const statusLabels = { queued:'排队中', running:'下载中', success:'下载完成', failed:'下载失败', skipped:'已跳过', cancelled:'已取消', interrupted:'运行中断' }
 function defaults(script) { return Object.fromEntries((script?.params || []).map(p => [p.name, p.default ?? (p.kind === 'switch' ? false : '')])) }
 function select(id) {
   if (selectedId.value !== id) cancelPreview()
@@ -114,10 +115,13 @@ async function submit() {
     if (mainParam.value) params[mainParam.value.name] = shareText(params[mainParam.value.name])
     if (selectedId.value === 'weibo') params.url = String(params.url || '').match(/https?:\/\/[^\s<>"，。！？）)]+/i)?.[0] || params.url
     const created = await api.createTask(selectedId.value, params)
-    task.value = created; saved.task = created; upsertTaskSummary(created)
+    // A fast worker can report progress or finish before the create response arrives.
+    const live = store.tasks.find(item => item.id === created.id)
+    const latest = live && live.status !== 'queued' && ['queued', 'running'].includes(created.status) ? live : created
+    task.value = latest; saved.task = latest; upsertTaskSummary(latest)
     cancelPreview(); entry.value = null; previewError.value = ''; previewMessage.value = ''
     toast('已创建下载任务', 'success')
-    if (created.status === 'success') loadPreview()
+    if (latest.status === 'success') loadPreview()
   } catch(e) { toast(e.message, 'error') }
   finally { submitting.value = false }
 }
@@ -165,7 +169,9 @@ function updateTask(summary) {
 const unsubscribe = onTaskEvent(msg => {
   if (msg.type === 'task_update') updateTask(msg.task)
   if (msg.type === 'library_cover' && entry.value?.id === msg.entry.id) Object.assign(entry.value, msg.entry)
-  if (msg.type === 'task_progress' && msg.task_id === task.value?.id) updateTask({ id: msg.task_id, progress: msg.progress })
+  if (msg.type === 'task_progress' && msg.task_id === task.value?.id && ['queued','running'].includes(task.value.status)) {
+    updateTask({ id: msg.task_id, status: 'running', progress: msg.progress })
+  }
   if (msg.type === 'library_indexed' && msg.task_id === task.value?.id) resumePreview()
   if (msg.type === 'reconnect') refreshTrackedTask().then(resumePreview)
 })
@@ -230,18 +236,19 @@ onBeforeUnmount(()=>{disposed=true; cancelPreview(); clearInterval(pollTimer); u
           <p v-if="!selected.available" class="error-text">脚本文件不可用，请检查项目文件是否完整。</p>
         </form>
         <div v-if="currentTask && !previewVisible" class="download-activity" aria-label="当前下载任务">
-          <div class="result-task"><PlatformLogo :platform="task.script_id"/><strong>{{ statusLabels[task.status] || task.status }}</strong><button type="button" class="text-button" @click="openTask">查看任务</button></div>
-          <ActivityProgress :status="task.status" :progress="task.progress" label="当前下载进度"/>
+          <div class="result-task"><Avatar :src="taskAuthorAvatar(task)" :name="taskAuthor(task)" :size="30"/><PlatformLogo :platform="task.script_id" :size="20"/><strong class="download-author">{{ taskAuthorLabel(task) }}</strong><button type="button" class="text-button" @click="openTask">查看任务</button></div>
+          <ActivityProgress download :status="task.status" :progress="task.progress" label="当前下载进度"/>
           <button v-if="['queued','running'].includes(task.status)" type="button" class="btn btn-danger-ghost btn-sm" @click="api.cancelTask(task.id).then(updateTask).catch(e=>toast(e.message,'error'))">取消下载</button>
         </div>
       </section>
       <Transition name="download-preview">
       <section v-if="previewVisible" class="card result-panel" aria-label="预览">
         <h2>预览</h2>
-          <div class="result-task"><PlatformLogo :platform="task.script_id"/><div><strong>{{ task.script_name }}</strong><p class="task-id">任务 {{ task.id }}</p></div><span :class="'tag tag-'+task.status">{{ statusLabels[task.status] || task.status }}</span></div>
+          <div class="result-task"><Avatar :src="taskAuthorAvatar(task)" :name="taskAuthor(task) || entry?.author" :size="30"/><PlatformLogo :platform="task.script_id" :size="20"/><div><strong class="download-author">{{ taskAuthor(task) || entry?.author || task.script_name }}</strong><p class="task-id">任务 {{ task.id }}</p></div></div>
+          <ActivityProgress download :status="task.status" :progress="task.progress" label="下载结果"/>
           <div class="completed-preview">
             <button v-if="entry" class="cover-button" aria-label="在媒体库打开本次下载" @click="openLibrary"><img v-if="coverUrl" :src="coverUrl" alt="本次下载的内容封面" :style="entry.cover_face?{objectPosition:`${entry.cover_face.x*100}% ${entry.cover_face.y*100}%`}:{}"><span v-else class="text-cover"><AppIcon name="library" :size="60"/>文字内容已保存</span></button>
-            <p v-if="entry" class="result-caption">{{ entry.author }} · {{ entry.sort_at || entry.date_dir }}</p>
+            <p v-if="entry" class="result-caption">{{ entry.sort_at || entry.date_dir }}</p>
             <p v-if="previewMessage" class="muted" role="status">{{ previewMessage }} <button v-if="!previewLoading" class="text-button" @click="loadPreview">继续查看</button></p><p v-if="previewError" class="muted" role="alert">{{ previewError }} <button class="text-button" @click="loadPreview">重试</button></p><p v-if="!entry && !previewLoading && !previewError && !previewMessage" class="muted">可继续加载此任务的内容。<button class="text-button" @click="loadPreview">加载预览</button></p>
           </div>
           <div class="form-actions"><button class="btn btn-ghost btn-sm" @click="openTask">查看任务</button><button v-if="entry" class="btn btn-primary btn-sm" @click="openLibrary">打开媒体库</button></div>
@@ -252,6 +259,7 @@ onBeforeUnmount(()=>{disposed=true; cancelPreview(); clearInterval(pollTimer); u
   </div>
 </template>
 <style scoped>
+.download-author { overflow-wrap: anywhere; min-width: 0; }
 /* Explicit download layout motion; keep text unscaled and ignore the OS reset. */
 .download-columns { display:grid; grid-template-columns:minmax(0,1fr); gap:24px; align-items:start; }
 .download-form,.result-panel { grid-area:1 / 1; min-width:0; }

@@ -1,6 +1,18 @@
 export function taskAuthor(task) {
-  const values = [task.author, task.metadata?.subscription?.author, task.metadata?.live?.author]
+  const values = [task.author, task.progress?.author, task.metadata?.subscription?.author,
+    task.metadata?.live?.author, task.metadata?.content?.author]
   return values.find(value => typeof value === 'string' && value.trim())?.trim() || ''
+}
+
+export function taskAuthorLabel(task) {
+  return taskAuthor(task) || ({ queued: '等待识别博主', running: '正在识别博主' }[task.status] || '博主待识别')
+}
+
+export function taskAuthorAvatar(task) {
+  if (task.author_avatar_url || task.avatar_url) return task.author_avatar_url || task.avatar_url
+  const id = task.progress?.author_id
+  const platform = taskPlatform(task)
+  return id && ['weibo', 'douyin'].includes(platform) ? `/api/authors/${platform}/${encodeURIComponent(id)}/avatar` : null
 }
 
 export function taskTitle(task) {

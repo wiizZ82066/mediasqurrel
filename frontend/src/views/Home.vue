@@ -11,6 +11,7 @@ import ActivityProgress from '../components/ActivityProgress.vue'
 import { livePresentation } from '../live-status.js'
 import RecordingClock from '../components/RecordingClock.vue'
 import { homeThumbnail, homeTime, nextScanLabel } from '../home-presentation.js'
+import { taskAuthor, taskAuthorLabel, taskAuthorAvatar } from '../task-presentation.js'
 
 const data = ref(store.homeState.data), error = ref(''), loading = ref(!data.value), revealing = ref('')
 const downloads = computed(() => data.value?.downloads)
@@ -18,7 +19,12 @@ const live = computed(() => data.value?.live)
 const scans = computed(() => data.value?.scans)
 const currentLive = computed(() => live.value?.current ? livePresentation(live.value.current) : null)
 const clockRecord = computed(() => store.activity?.recordings?.find(record => record.id === live.value?.current?.record?.id))
-const firstTask = computed(() => downloads.value?.items[0])
+const firstTask = computed(() => {
+  const item = downloads.value?.items[0]
+  if (!item) return null
+  const current = store.wsConnected && store.tasks.find(task => task.id === item.id && task.status === item.status)
+  return current ? { ...item, progress: current.progress } : item
+})
 let controller, poll, debounce, unsubscribe, disposed = false, scrollElement
 async function refresh() {
   if (controller || disposed || document.hidden) return
@@ -54,7 +60,9 @@ onMounted(async () => {
   if (scrollElement) scrollElement.scrollTop = store.homeState.scrollTop
   scrollElement?.addEventListener('scroll', rememberScroll, { passive: true })
   refresh(); poll = setInterval(refresh, 15000)
-  unsubscribe = onTaskEvent(queueRefresh)
+  unsubscribe = onTaskEvent(event => {
+    if (!['task_progress', 'task_log'].includes(event.type)) queueRefresh()
+  })
   document.addEventListener('visibilitychange', visible)
 })
 onBeforeUnmount(() => {
@@ -77,9 +85,9 @@ onBeforeUnmount(() => {
         <div class="widget-number"><strong>{{ downloads ? downloads.running : '—' }}</strong><span>正在下载</span></div>
         <p class="widget-description">{{ downloads ? (downloads.queued ? `${downloads.queued} 个任务排队中` : downloads.running ? '正在保存喜欢的内容' : '暂无下载任务') : '正在读取任务状态…' }}</p>
         <div class="widget-detail" v-if="firstTask">
-          <div class="mini-author"><Avatar :src="firstTask.avatar_url" :name="firstTask.author" :size="26"/><PlatformLogo v-if="['weibo', 'douyin'].includes(firstTask.script_id)" :platform="firstTask.script_id" :size="16"/><span>{{ firstTask.author || firstTask.script_name }}</span></div>
+          <div class="mini-author"><Avatar :src="taskAuthorAvatar(firstTask)" :name="taskAuthor(firstTask)" :size="26"/><PlatformLogo v-if="['weibo', 'douyin'].includes(firstTask.script_id)" :platform="firstTask.script_id" :size="16"/><span>{{ taskAuthorLabel(firstTask) }}</span></div>
           <p class="widget-title"><ContentText :platform="firstTask.script_id" :text="firstTask.display_title || '正在获取内容信息'"/></p>
-          <ActivityProgress :status="firstTask.status" :progress="firstTask.progress" label="当前下载进度"/>
+          <ActivityProgress download :status="firstTask.status" :progress="firstTask.progress" label="当前下载进度"/>
         </div>
         <p v-else class="widget-idle">{{ downloads ? '完成的内容会出现在下方媒体卡片中。' : '状态就绪后显示当前任务。' }}</p>
         <router-link class="widget-footer" to="/tasks">查看任务记录<AppIcon name="chevron-right" :size="14"/></router-link>

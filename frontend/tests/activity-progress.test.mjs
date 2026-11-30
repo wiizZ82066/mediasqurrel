@@ -73,3 +73,30 @@ test('indeterminate travel spans left to right, including the explicit progress-
   assert.equal(keyframes.get('from'), 'translateX(-100%)')
   assert.ok(parseFloat(keyframes.get('to').match(/[\d.]+/)[0]) >= 100 / .3)
 })
+
+test('a running download loops with measured media counts and bytes', async () => {
+  const progress = { label: '正在下载第 2 张图片', percent: 42, completed: 1, total: 4,
+    media: { photo: { completed: 1, total: 3 }, live: { completed: 0, total: 1 } },
+    bytes_done: 1024, bytes_total: 4096 }
+  const html = await render({ download: true, status: 'running', progress })
+  assert.match(html, /progress-indeterminate/)
+  assert.match(html, /图片 1\/3 · Live 图 0\/1/)
+  assert.match(html, /当前文件 1.0 KB \/ 4.0 KB/)
+  assert.match(html, /aria-valuenow="1"/)
+  assert.match(html, /aria-valuemax="4"/)
+  assert.doesNotMatch(html, /42%|progress-fill/)
+  const parsing = await render({ download: true, status: 'running', progress: { label: '正在解析链接' } })
+  assert.match(parsing, /progress-indeterminate/)
+  assert.doesNotMatch(parsing, /aria-valuenow=|0%|总量未知/)
+})
+
+test('download results retain true counts and never animate a terminal or queued task', async () => {
+  for (const status of ['success', 'failed', 'interrupted', 'cancelled', 'skipped', 'queued']) {
+    const html = await render({ download: true, status, progress: { percent: 100, completed: 2, total: 3 } })
+    assert.match(html, /文件 2\/3/)
+    assert.doesNotMatch(html, /100%|role="progressbar"|progress-indeterminate/)
+  }
+  const cached = await render({ download: true, status: 'success', progress: { reused: true, percent: 100 } })
+  assert.match(cached, /本地存档已核验/)
+  assert.doesNotMatch(cached, /100%|文件 0/)
+})

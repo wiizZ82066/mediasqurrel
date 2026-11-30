@@ -56,6 +56,15 @@ class HomeTests(unittest.TestCase):
             self.assertNotIn('logs', item)
             self.assertNotIn('metadata', item)
 
+    def test_manual_download_has_author_and_avatar_before_it_is_indexed(self):
+        progress = {'label': '正在下载图片', 'author': 'Example 🐿️', 'author_id': '123',
+                    'media': {'photo': {'completed': 1, 'total': 3}}}
+        self.store.save(dict(id='manual', script_id='weibo', script_name='微博', script_icon='',
+                             status='running', created_at='2030-01-01', params={}, metadata={}, progress=progress))
+        item = home_api.snapshot()[0]['downloads']['items'][0]
+        self.assertEqual((item['author'], item['avatar_url']), ('Example 🐿️', '/api/authors/weibo/123/avatar'))
+        self.assertEqual(item['progress']['media'], progress['media'])
+
     def test_next_scan_respects_retry_disabled_and_already_running(self):
         for number in (1, 2, 3):
             self.sub(number, enabled=number != 3)

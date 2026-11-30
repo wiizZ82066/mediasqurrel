@@ -963,10 +963,25 @@ test('task content time distinguishes publication, broadcast and recording from 
   assert.deepEqual(taskContentTime({...live,broadcast_started_at:'2026-10-20T11:00:00Z'}),{label:'开播',value:'2026-10-20T11:00:00Z'})
 })
 
+test('new downloads appear at the top of tasks without pulling readers away from history', async t => {
+  const { state, api, event } = setupComponent('Tasks', t)
+  const task = { id: 'fresh', status: 'running', progress: { author: '示例博主' } }
+  let reads = 0
+  api.taskPage = async () => { reads++; return { items: [task], next_cursor: null } }
+  event({ type: 'task_update', task })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(state.tasks.value[0].id, 'fresh')
+  state.cursor.value = 'previous-page'
+  event({ type: 'task_update', task: { ...task, id: 'another' } })
+  assert.equal(reads, 1)
+  assert.equal(state.changed.value, true)
+})
+
 test('tasks identify pending subscriptions and recordings without guessing names from input links', t => {
   setupComponent('Tasks', t)
   const name = '很长但需要完整显示的名字'.repeat(30)
   assert.equal(taskAuthor({metadata:{subscription:{author:name}}}),name)
+  assert.equal(taskAuthor({progress:{author:'从作品识别的博主'}}),'从作品识别的博主')
   assert.equal(taskTitle({metadata:{subscription:{title:'标题 🎉'}}}),'标题 🎉')
   assert.equal(taskAuthor({params:{url:'https://example.invalid/someone'}}),'')
   assert.equal(taskPlatform({script_id:'douyin_live',metadata:{live:{}}}),'douyin')

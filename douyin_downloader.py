@@ -29,7 +29,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 import requests
-from app.progress import DownloadProgress
+from app.progress import DownloadProgress, PendingMediaTransfer
 from app import config
 from app.archive import atomic_output, atomic_write_text, begin_entry
 from app.douyin_content import (album_images, content_id, image_motion_sources, image_source_urls, is_album,
@@ -465,6 +465,10 @@ def save_content(ad: dict, out_root: str) -> str:
     desc = (ad.get("desc") or "").strip()
     create_time = ad.get("create_time")
     video = ad.get("video") or {}
+    cover_urls = list(dict.fromkeys(media_urls(video.get('origin_cover')) + media_urls(video.get('cover'))))
+    progress = DownloadProgress(media={'video': 1, 'cover': int(bool(cover_urls))},
+                                author=nickname, author_id=ad["author"].get("sec_uid"))
+    progress.stage('正在核对本地存档…')
     preferred_urls, fallback_urls = video_source_urls(video)
     urls = preferred_urls + fallback_urls
 
@@ -482,19 +486,20 @@ def save_content(ad: dict, out_root: str) -> str:
     out_dir = archive.folder
     print("保存目录:", out_dir)
     if archive.existing_complete:
+        progress.existing_archive()
         print("此内容已有完整存档，已校验文件清单")
         return out_dir
     out_path = os.path.join(out_dir, aweme_id + ".mp4")
     files = ["context.md", aweme_id + ".mp4"]
 
-    cover_urls = list(dict.fromkeys(media_urls(video.get('origin_cover')) + media_urls(video.get('cover'))))
-    progress = DownloadProgress(1 + bool(cover_urls))
     print('优先下载平台播放源，避免使用带水印的下载副本', flush=True)
+    progress.select('video')
     size = download_video((preferred_urls, fallback_urls), out_path, progress)
     print("下载完成:", out_path, f"({size} bytes)")
 
     # 下载官方封面（origin_cover 优先，比抽帧质量高；供媒体库卡片使用）
     if cover_urls:
+        progress.select('cover')
         cover_path = os.path.join(out_dir, aweme_id + "_cover.jpg")
         for cover_url in cover_urls:
             try:
@@ -551,6 +556,9 @@ def _save_album(ad, out_root):
             stems.append(still_stem)
             # A less detailed response must also accept an already verified Live for this slot.
             poster_groups.append([path + ext for path in (still_stem, live_stem) for ext in _IMAGE_SUFFIXES])
+    progress = DownloadProgress(media={'photo': len(motions) - len(clips), 'live': len(clips)},
+                                author=nickname, author_id=author.get('sec_uid'))
+    progress.stage('正在核对本地存档…')
     archive = begin_entry(out_root, sanitize(nickname), time.strftime('%Y-%m-%d-%H-%M', date),
                           'douyin', identity, canonical, required_files=clips, required_file_groups=poster_groups)
     folder = Path(archive.folder)
@@ -558,6 +566,7 @@ def _save_album(ad, out_root):
     if archive.existing_complete:
         if not motions:
             raise ValueError('图集没有返回图片列表，无法核对已存媒体')
+        progress.existing_archive()
         print('此内容已有完整存档，已校验文件清单')
         return archive.folder
     text = str(ad.get('desc') or '').strip()
@@ -576,7 +585,6 @@ def _save_album(ad, out_root):
     for index, motion in enumerate(motions, 1):
         if motion is not None and not any(motion):
             raise ValueError(f'图集第 {index} 张是 Live 图，但没有返回动态视频地址，存档未完成')
-    progress = DownloadProgress(len(candidates) + len(clips))
     files = ['context.md']
     posters, gallery = [], []
     for index, urls in enumerate(candidates, 1):
@@ -585,12 +593,16 @@ def _save_album(ad, out_root):
         if base.parent.resolve() != base.parent:
             raise ValueError('图集媒体目录不能指向其他位置')
         _, fallback_urls = image_source_urls(images[index - 1])
-        image = download_image(urls, base, progress, fallback_urls=fallback_urls)
+        kind = 'live' if motion is not None else 'photo'
+        progress.select(kind, part='的封面' if motion is not None else '')
+        poster_progress = PendingMediaTransfer(progress) if motion is not None else progress
+        image = download_image(urls, base, poster_progress, fallback_urls=fallback_urls)
         relative = image.relative_to(folder).as_posix()
         posters.append(relative)
         files.append(relative)
         if motion is not None:
             clip = stem + '.mp4'
+            progress.select('live', part='的动态视频')
             download_video(motion, folder / clip, progress, minimum_frames=2)
             files.append(clip)
             gallery.append(clip)

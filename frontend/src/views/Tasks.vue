@@ -12,7 +12,7 @@ import RecordingClock from '../components/RecordingClock.vue'
 import RecordingPlayer from '../components/RecordingPlayer.vue'
 import { prepareRecordingPlayer } from '../recording-playback.js'
 import { liveLabels, liveDuration, liveSize } from '../live-status.js'
-import { taskAuthor, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary } from '../task-presentation.js'
+import { taskAuthor, taskAuthorLabel, taskAuthorAvatar, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary } from '../task-presentation.js'
 
 const router = useRouter()
 const route = useRoute()
@@ -108,7 +108,12 @@ function rememberList() {
   })
 }
 
-async function loadPage({ target = cursor.value, reset = false, restore = false } = {}) {
+function followingNewTasks(target) {
+  return !target && !query.value.trim() && scope.value === 'current'
+    && !Object.keys(logs).length && !(contentElement?.scrollTop > 8)
+}
+
+async function loadPage({ target = cursor.value, reset = false, restore = false, catchUp = true } = {}) {
   pageRequest?.abort()
   const controller = new AbortController()
   pageRequest = controller
@@ -121,10 +126,13 @@ async function loadPage({ target = cursor.value, reset = false, restore = false 
   try {
     const result = await api.taskPage({ cursor: target, status: status.value, q: query.value.trim(), scope: scope.value, signal: controller.signal })
     if (disposed || sequence !== pageSequence) return false
+    const newlyActive = followingNewTasks(target) && [...liveUpdates.values()].some(task =>
+      isActive(task) && visibleTask(task) && !result.items.some(item => item.id === task.id))
+    if (newlyActive && catchUp) return loadPage({ target, reset, restore, catchUp: false })
     tasks.value = result.items.map((task) => {
       const latest = liveUpdates.has(task.id) ? mergeTaskSummary(task, liveUpdates.get(task.id)) : task
       if (detailUpdates.has(task.id)) Object.assign(latest, detailUpdates.get(task.id))
-      return progressUpdates.has(task.id) ? { ...latest, progress: progressUpdates.get(task.id) } : latest
+      return isActive(latest) && progressUpdates.has(task.id) ? { ...latest, progress: progressUpdates.get(task.id) } : latest
     })
       .filter(visibleTask)
     cursor.value = target
@@ -133,7 +141,7 @@ async function loadPage({ target = cursor.value, reset = false, restore = false 
     if (reset) previous.value = []
     const visible = new Set(tasks.value.map((task) => task.id))
     for (const id of Object.keys(logs)) if (!visible.has(id)) closeLogs(id)
-    changed.value = false
+    changed.value = newlyActive
     loading.value = false
     await nextTick()
     if (disposed || sequence !== pageSequence) return false
@@ -293,7 +301,10 @@ function onLogScroll(id, event) {
 const unsubscribe = onTaskEvent((event) => {
   if (event.type === 'task_update') {
     if (scope.value === 'deleted') return
-    if (loading.value) liveUpdates.set(event.task.id, mergeTaskSummary(liveUpdates.get(event.task.id), event.task))
+    if (loading.value) {
+      liveUpdates.set(event.task.id, mergeTaskSummary(liveUpdates.get(event.task.id), event.task))
+      progressUpdates.delete(event.task.id)
+    }
     const index = tasks.value.findIndex((task) => task.id === event.task.id)
     if (index >= 0) {
       if (!visibleTask(event.task)) {
@@ -301,6 +312,8 @@ const unsubscribe = onTaskEvent((event) => {
         closeLogs(event.task.id)
         changed.value = true
       } else tasks.value.splice(index, 1, mergeTaskSummary(tasks.value[index], event.task))
+    } else if (!loading.value && isActive(event.task) && visibleTask(event.task) && followingNewTasks(cursor.value)) {
+      loadPage({ target: '' })
     } else changed.value = true
   } else if (event.type === 'library_indexed') {
     const details = Object.fromEntries(['author', 'author_avatar_url', 'display_title', 'published_at']
@@ -311,7 +324,7 @@ const unsubscribe = onTaskEvent((event) => {
   } else if (event.type === 'task_progress') {
     if (loading.value) progressUpdates.set(event.task_id, event.progress)
     const task = tasks.value.find((item) => item.id === event.task_id)
-    if (task) task.progress = event.progress
+    if (task && isActive(task)) task.progress = event.progress
   } else if (event.type === 'task_log') {
     const view = logs[event.task_id]
     if (view?.mode === 'live') {
@@ -452,9 +465,9 @@ onBeforeUnmount(() => {
         <button class="task-head" :aria-expanded="!!logs[task.id]" :aria-controls="`logs-${task.id}`" :disabled="task.hidden" @click="toggleLogs(task.id)">
           <span class="task-info">
             <span class="task-author-row">
-              <Avatar :src="task.author_avatar_url" :name="taskAuthor(task)" :size="34"/>
+              <Avatar :src="taskAuthorAvatar(task)" :name="taskAuthor(task)" :size="34"/>
               <PlatformLogo v-if="['weibo','douyin'].includes(taskPlatform(task))" :platform="taskPlatform(task)" :size="24"/>
-              <span class="task-author" :class="{unknown:!taskAuthor(task)}">{{ taskAuthor(task) || '博主待识别' }}</span>
+              <span class="task-author" :class="{unknown:!taskAuthor(task)}">{{ taskAuthorLabel(task) }}</span>
               <span v-if="task.metadata?.live" class="task-kind">录播</span>
             </span>
             <span class="task-content-row">
@@ -472,7 +485,7 @@ onBeforeUnmount(() => {
         <p v-if="task.metadata?.live" class="attempt-note">录播 {{liveDuration(task.metadata.live.duration_seconds)}} · {{liveSize(task.metadata.live.bytes)}} · 弹幕 {{task.metadata.live.chat_messages || 0}} 条<span v-if="task.status==='interrupted'"> · 本次录制未完整结束，已有文件保留</span></p>
         <p v-else-if="task.status === 'interrupted'" class="interrupted-note">程序退出时下载尚未结束。可创建新任务重试，不会自动续传。</p>
         <p v-if="task.error" class="task-error">{{ task.error }}</p>
-        <ActivityProgress :progress="task.progress" :status="task.status" :label="`${task.script_name}进度`">
+        <ActivityProgress :download="!task.metadata?.live" :progress="task.progress" :status="task.status" :label="`${task.script_name}进度`">
           <template v-if="task.status === 'success'" #message-suffix>
             <span class="completion-time"> · <time v-if="task.finished_at" :datetime="task.finished_at" :title="task.metadata?.live ? '录制结束时间' : '下载完成时间'">{{ formatTime(task.finished_at) }}</time><span v-else>完成时间未记录</span></span>
           </template>

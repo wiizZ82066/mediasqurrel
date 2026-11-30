@@ -15,8 +15,8 @@ def snapshot(active_ids=(), scanning_ids=()):
     # Counts come from SQLite, not the most recent 50 tasks or the browser cache.
     tasks = task_authors.enrich((running['items'] + queued['items'])[:3])
     tasks = [{key: task.get(key) for key in (
-        'id', 'status', 'script_id', 'script_name', 'author', 'avatar_url',
-        'display_title', 'progress')} for task in tasks]
+        'id', 'status', 'script_id', 'script_name', 'author', 'display_title', 'progress')
+    } | {'avatar_url': task.get('author_avatar_url')} for task in tasks]
     with db.connect() as connection:
         next_scan = connection.execute('''
             WITH upcoming AS (

@@ -154,7 +154,8 @@ export function connectWS() {
       }
     } else if (msg.type === 'task_progress') {
       const task = store.tasks.find((t) => t.id === msg.task_id)
-      if (task) {
+      if (task && ['queued', 'running'].includes(task.status)) {
+        task.status = 'running'
         task.progress = msg.progress
         taskRevisions.set(task.id, ++taskRevision)
       }

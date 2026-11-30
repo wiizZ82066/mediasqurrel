@@ -39,7 +39,7 @@ except Exception:
 from app.image_processing import cv2
 import requests
 from playwright.sync_api import sync_playwright
-from app.progress import DownloadProgress
+from app.progress import DownloadProgress, PendingMediaTransfer
 from app import config
 from app.archive import atomic_output, atomic_write_text, begin_entry
 from app.content_text import html_to_text, weibo_post_text
@@ -181,21 +181,6 @@ def _download_file_once(url: str, path: str, referer: str = "https://weibo.com/"
         return False
 
 
-class _PendingImageProgress:
-    """A source transfer is not a completed image until repair/publication ends."""
-    def __init__(self, progress):
-        self.progress = progress
-
-    def start_file(self, length):
-        self.progress.start_file(length)
-
-    def advance(self, size):
-        self.progress.advance(size)
-
-    def finish_file(self):
-        pass
-
-
 def _publish_image(source, destination):
     # Source is already validated and fsynced, on the same filesystem.
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -214,7 +199,7 @@ def download_photo(url, folder, index, progress=None):
     with tempfile.TemporaryDirectory(prefix='.weibo-image-', dir=folder) as working:
         working = Path(working)
         original = working / 'source'
-        if not download_file(url, str(original), progress=_PendingImageProgress(progress) if progress else None):
+        if not download_file(url, str(original), progress=PendingMediaTransfer(progress) if progress else None):
             return None
         try:
             info = image_info(original)
@@ -469,7 +454,9 @@ def extract_post(page, url: str, *, for_download=False) -> dict:
         if not expected and not full_text.strip():
             raise ValueError('微博没有可保存的正文或媒体，请检查作品状态')
         page_title = page.title()
-        username = sanitize_filename((api_data.get("user") or {}).get("screen_name") or "")
+        user = api_data.get("user") or {}
+        nickname = user.get("screen_name") or ""
+        username = sanitize_filename(nickname)
         created = api_data.get("created_at") or ""
         # IP 属地：region_name 形如 '发布于 安徽'，去掉前缀
         ip_region = re.sub(r"^发布于\s*", "", api_data.get("region_name") or "").strip()
@@ -487,6 +474,8 @@ def extract_post(page, url: str, *, for_download=False) -> dict:
             "title": page_title,
             "text": full_text,
             "username": username,
+            "nickname": nickname,
+            "author_id": str(user.get("idstr") or user.get("id") or ""),
             "created_at": created,
             "ip_region": ip_region,
             "publish_time": publish_time,
@@ -670,6 +659,10 @@ def _post_identity(data: dict) -> str:
 
 
 def save_content(data: dict, out_root: str) -> str:
+    nickname = data.get("nickname") or (data["username"] if data["username"] != "unknown" else None)
+    progress = DownloadProgress(media={"photo": len(data["normal_imgs"]), "live": len(data["live_videos"])},
+                                author=nickname, author_id=data.get("author_id"))
+    progress.stage("正在核对本地存档…")
     required = ['context.md']
     photo_groups = [[f'photo/img{index:02d}{extension}' for extension in (*EXTENSIONS.values(), '.jpeg')]
                     for index in range(1, len(data['normal_imgs']) + 1)]
@@ -681,9 +674,9 @@ def save_content(data: dict, out_root: str) -> str:
     folder = archive.folder
     print(f"[*] 保存目录: {folder}")
     if archive.existing_complete:
+        progress.existing_archive()
         print("[*] 此内容已有完整存档，已校验文件清单")
         return folder
-    progress = DownloadProgress(len(data["normal_imgs"]) + len(data["live_videos"]))
     failed = 0
     files = ["context.md"]
     photo_processing = []
@@ -703,6 +696,7 @@ def save_content(data: dict, out_root: str) -> str:
     if photo_dir:
         print(f"[*] 下载 {len(data['normal_imgs'])} 张普通图片 -> {photo_dir}")
         for idx, url in enumerate(data["normal_imgs"], 1):
+            progress.select("photo", idx)
             large = orj360_to_large(url)
             result = download_photo(large, folder, idx, progress)
             if result:
@@ -718,12 +712,15 @@ def save_content(data: dict, out_root: str) -> str:
     if live_dir:
         print(f"[*] 下载 {len(data['live_videos'])} 个 Live 视频 -> {live_dir}")
         for idx, url in enumerate(data["live_videos"], 1):
+            progress.select("live", idx)
             name = f"live{idx:02d}"
             mov_path = os.path.join(live_dir, f"{name}.mov")
             jpg_path = os.path.join(live_dir, f"{name}.jpg")
-            if download_file(url, mov_path, progress=progress):
+            if download_file(url, mov_path, progress=PendingMediaTransfer(progress)):
                 print(f"    [+] {name}.mov")
+                progress.stage("正在提取 Live 图封面…")
                 if extract_cover_from_mov(mov_path, jpg_path):
+                    progress.finish_file()
                     saved_media['live', idx] = f"live/{name}.mov"
                     print(f"    [+] {name}.jpg (封面)")
                     files.extend((f"live/{name}.mov", f"live/{name}.jpg"))

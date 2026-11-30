@@ -37,7 +37,7 @@ function component(name, t) {
   const api = {}, listeners = new Set(), cleanups = [], mounted = [], pushed = [], notices = []
   const route = vue.reactive({ query: {}, fullPath: '/library' })
   const store = vue.reactive({
-    libraryState: {}, wsConnected: true,
+    libraryState: {}, tasks: [], wsConnected: true,
     downloadState: { selectedId: 'weibo', drafts: {}, task: { ...completed('task-a'), status: 'running' } },
     taskListState: { items: [], previous: [], q: '', status: '', cursor: '', nextCursor: null },
   })
@@ -100,6 +100,25 @@ test('download preview waits for success, follows its platform and resets on a n
   assert.equal(state.previewVisible.value, false)
   assert.equal(state.entry.value, null)
   assert.equal(state.currentTask.value.id, 'task-b')
+})
+
+test('a delayed create response keeps live download progress and terminal events win', async t => {
+  const { state, store, api, emit } = component('Download', t)
+  const created = { id: 'fast-album', script_id: 'weibo', status: 'queued' }
+  api.createTask = async () => {
+    store.tasks.push({ ...created, status: 'running', progress: { author: '作品博主', completed: 1, total: 3 } })
+    return created
+  }
+  api.libraryLocate = async () => ({ entry_id: 'ready' })
+  api.libraryEntry = async () => entry('ready')
+  await state.submit()
+  assert.equal(state.task.value.status, 'running')
+  assert.equal(taskAuthor(state.task.value), '作品博主')
+  assert.equal(state.task.value.progress.completed, 1)
+  emit({ type: 'task_update', task: { ...created, status: 'success', progress: { completed: 3, total: 3 } } })
+  emit({ type: 'task_progress', task_id: created.id, progress: { completed: 2, total: 3 } })
+  assert.equal(state.task.value.progress.completed, 3)
+  assert.equal(state.previewVisible.value, true)
 })
 
 test('library locate waits through 202 responses and returns the first ready entry without manual retry', async t => {
