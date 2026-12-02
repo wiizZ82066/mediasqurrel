@@ -464,9 +464,10 @@ onBeforeUnmount(()=>{++collectionPlaybackSequence;releaseRecording();stopCardLiv
                   <button v-if="gallery.gallery.length>1" class="viewer-button gallery-prev" :disabled="galleryIndex===0" aria-label="上一项" @click="navigateMedia(-1)"><AppIcon name="chevron-left" :size="22" /></button>
                   <div :key="currentItem.id || currentItem.rel" class="gallery-media" @pointerenter="hoverLive" @pointerleave="leaveLive">
                     <template v-if="currentItem.live">
+                      <button type="button" class="live-surface" aria-label="播放 Live 图" :aria-pressed="livePlaying" @click="toggleLive">
+                        <img v-if="!livePlaying" :src="currentItem.poster ? mediaUrl(currentLocation,currentItem.poster) : thumbUrl(currentLocation,currentItem.rel)" alt="" @load="fitMedia" @error="mediaError='静态画面无法读取，可点按画面尝试播放。'">
+                      </button>
                       <video v-if="livePlaying" ref="liveVideo" :src="mediaUrl(currentLocation,currentItem.rel)" :poster="currentItem.poster?mediaUrl(currentLocation,currentItem.poster):undefined" controls muted loop playsinline preload="metadata" @loadedmetadata="fitMedia" @resize="fitMedia" @error="liveError"></video>
-                      <img v-else-if="currentItem.poster" :src="mediaUrl(currentLocation,currentItem.poster)" alt="Live 图静态画面，鼠标悬停可静音播放" @load="fitMedia" @error="mediaError='静态画面无法读取，可尝试播放 Live 图。'">
-                      <button class="live-play" :aria-pressed="livePlaying" @click="toggleLive"><AppIcon name="live" :size="18" />{{ livePlaying?'停止 Live 图':'播放 Live 图' }}</button>
                     </template>
                     <template v-else-if="currentItem.type==='video'">
                       <video v-if="!suspendingVideo" ref="segmentVideo" :key="currentItem.id || currentItem.rel" :src="currentItem.playback_info_url?undefined:mediaUrl(currentLocation,currentItem.rel)" :poster="currentItem.poster?mediaUrl(currentLocation,currentItem.poster):undefined" controls playsinline preload="metadata" @loadedmetadata="videoMetadata" @resize="fitMedia" @ended="continueCollection" @error="mediaError='视频无法读取或浏览器不支持此格式，请检查原文件。'"></video>
