@@ -108,7 +108,8 @@ def _preferred_store(paths):
         raise ValueError("直接使用配对目录作为媒体库时，数据库需要独立子目录")
     if not database.is_file() or not library.is_dir():
         return None
-    with database.open("rb") as stream:
+    # This probe runs every five seconds. Read only the SQLite header on the media drive.
+    with database.open("rb", buffering=0) as stream:
         if stream.read(16) != b"SQLite format 3\x00":
             raise ValueError("首选媒体库的数据库文件无效，未进行写入")
     return str(database), str(library), marker, identity

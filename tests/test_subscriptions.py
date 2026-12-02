@@ -556,13 +556,15 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return [self.item("baseline")]
 
-        with patch.dict(watcher.SCANNERS, weibo=scanner):
+        with patch.dict(watcher.SCANNERS, weibo=scanner), patch.object(watcher.activity, 'changed') as signal:
             running = asyncio.create_task(watcher.scan_sub(self.sub, trigger="interval"))
             await started.wait()
+            signal.set.assert_called_once()
             duplicate = await watcher.scan_sub(self.sub)
             self.assertTrue(duplicate["already_running"])
             release.set()
             await running
+            self.assertEqual(signal.set.call_count, 2)
         self.assertEqual(len(watcher.list_scans()), 1)
 
     async def test_scheduler_shutdown_awaits_cancelled_scan_cleanup(self):

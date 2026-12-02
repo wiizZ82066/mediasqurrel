@@ -1,6 +1,7 @@
 """Source-launch preflight tests use local fixtures and mocked build/probes."""
 import json
 from pathlib import Path
+from queue import Queue
 import socket
 import tempfile
 import threading
@@ -78,15 +79,37 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse((root / 'dist' / '.source-hash').exists())
 
     def test_backend_exit_stops_tray_but_cancelled_monitor_does_not(self):
+        from app import activity
         from run import _watch_backend
-        backend, tray = MagicMock(), MagicMock()
-        backend.is_alive.side_effect = [True, False]
-        _watch_backend(backend, tray, threading.Event())
-        tray.stop.assert_called_once()
-        stopped = threading.Event()
+        finished, stopped, signal = threading.Event(), threading.Event(), threading.Event()
+        waits = Queue()
+        tray = MagicMock()
+        refresh = MagicMock(side_effect=[False, True, True])
+        real_wait = signal.wait
+
+        def wait(timeout):
+            waits.put(timeout)
+            return real_wait(timeout)
+
+        with patch.object(activity, 'changed', signal), patch.object(signal, 'wait', side_effect=wait):
+            thread = threading.Thread(target=_watch_backend, args=(finished, tray, stopped, refresh), daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(waits.get(timeout=3), 1)  # Long startup.
+                signal.set()
+                self.assertIsNone(waits.get(timeout=3))   # Ready and idle, no timer.
+                signal.set()
+                self.assertIsNone(waits.get(timeout=3))   # A status change refreshed the tray.
+            finally:
+                finished.set()
+                signal.set()
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(refresh.call_count, 3)
+            tray.stop.assert_called_once()
         stopped.set()
         tray.reset_mock()
-        _watch_backend(backend, tray, stopped)
+        _watch_backend(finished, tray, stopped, refresh)
         tray.stop.assert_not_called()
 
     def test_missing_frontend_dependencies_are_actionable_without_install(self):

@@ -103,7 +103,7 @@ _handle_internal_run()
 
 try:
     import uvicorn
-    from app import config
+    from app import activity, config
 except Exception as _error:
     if _BACKGROUND:
         _report_startup_error(_error)
@@ -202,21 +202,21 @@ def _make_tray_icon():
     return load_brand_icon()
 
 
-def _watch_backend(worker, icon, stopped, refresh=None):
-    """Stop the tray after normal shutdown, watchdog shutdown or backend failure."""
-    count = 0
-    while not stopped.is_set():
-        worker.join(timeout=.25)
-        if not worker.is_alive():
-            if not stopped.is_set():
-                icon.stop()
+def _watch_backend(finished, icon, stopped, refresh):
+    """Wake on activity changes, tray teardown or the server thread's final signal."""
+    while True:
+        activity.changed.clear()
+        if stopped.is_set():
             return
-        count += 1
-        if refresh and count % 8 == 0:
-            try:
-                refresh()
-            except Exception:
-                pass
+        if finished.is_set():
+            icon.stop()
+            return
+        try:
+            ready = refresh()
+        except Exception:
+            ready = False
+        # A long startup has no activity event when Uvicorn finishes binding.
+        activity.changed.wait(None if ready else 1)
 
 
 def _tray_activity():
@@ -279,7 +279,7 @@ def _tray_exit_handler(server):
     return request
 
 
-def _run_tray(url: str, server, worker):
+def _run_tray(url: str, server, finished):
     """Keep the tray present until normal backend/child cleanup finishes."""
     from app.tray_menu import build_menu
     from app.tray_windows import create_icon
@@ -315,6 +315,7 @@ def _run_tray(url: str, server, worker):
         tray.visible = True
         print('[startup] 托盘已就绪')
         def refresh():
+            started = server.started
             title = 'Media Squirrel — ' + status_text()
             if tray.title != title:
                 tray.title = title
@@ -322,8 +323,8 @@ def _run_tray(url: str, server, worker):
                     tray.post_status()
                 else:
                     tray.update_menu()
-        refresh()
-        monitor = threading.Thread(target=_watch_backend, args=(worker, tray, stopped, refresh),
+            return started
+        monitor = threading.Thread(target=_watch_backend, args=(finished, tray, stopped, refresh),
                                    name='media-squirrel-tray-watch', daemon=True)
         monitor.start()
 
@@ -331,6 +332,7 @@ def _run_tray(url: str, server, worker):
         icon.run(setup=ready)
     finally:
         stopped.set()
+        activity.changed.set()
         if monitor:
             monitor.join(timeout=1)
 
@@ -448,6 +450,7 @@ def _serve_or_reopen(args, expected, existing):
     def request_restart():
         restart_requested.set()
         service.should_exit = True
+        activity.changed.set()
 
     if not getattr(sys, 'frozen', False) and not os.environ.get('MS_DESKTOP_TOKEN'):
         runtime.restart_handler = request_restart
@@ -463,7 +466,16 @@ def _serve_or_reopen(args, expected, existing):
         if not service.started:
             raise SystemExit('本地服务启动失败，请检查上方错误。')
         return restart_requested.is_set()
-    worker = threading.Thread(target=service.run, name='media-squirrel-server')
+    finished = threading.Event()
+
+    def serve():
+        try:
+            service.run()
+        finally:
+            finished.set()
+            activity.changed.set()
+
+    worker = threading.Thread(target=serve, name='media-squirrel-server')
     worker.start()
     try:
         import time
@@ -477,7 +489,7 @@ def _serve_or_reopen(args, expected, existing):
         if not worker.is_alive():
             raise SystemExit('本地服务启动失败，请检查上方错误。')
         try:
-            _run_tray(url, service, worker)
+            _run_tray(url, service, finished)
         except Exception as error:
             if _BACKGROUND:
                 raise RuntimeError('托盘启动失败，后台服务将正常退出。请使用 python run.py 检查 pystray 安装：' + str(error)) from error

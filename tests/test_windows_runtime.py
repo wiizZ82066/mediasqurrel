@@ -377,9 +377,9 @@ class LogAndTrayTests(unittest.TestCase):
             confirm.assert_not_called()
             self.assertTrue(server.should_exit)
             tray.stop.assert_not_called()
-        worker = MagicMock()
-        worker.is_alive.return_value = False
-        run._watch_backend(worker, tray, threading.Event())
+        finished = threading.Event()
+        finished.set()
+        run._watch_backend(finished, tray, threading.Event(), MagicMock())
         tray.stop.assert_called_once()
 
     def test_hidden_tray_failure_requests_normal_backend_shutdown(self):

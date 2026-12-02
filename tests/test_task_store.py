@@ -310,6 +310,17 @@ class TaskRuntimeTests(StoreFixture, unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - before, 0.1)
         await asyncio.sleep(0)
 
+    async def test_tray_receives_transitions_without_formatting_messages_for_closed_pages(self):
+        with patch.object(tm, 'WS_CLIENTS', set()), patch.object(tm.activity, 'changed') as changed, \
+                patch.object(tm, 'redact_value') as redact:
+            for kind in ('task_progress', 'task_log', 'sub_scan'):
+                await tm.broadcast({'type': kind})
+            changed.set.assert_not_called()
+            for kind in ('task_update', 'activity_changed'):
+                await tm.broadcast({'type': kind})
+            self.assertEqual(changed.set.call_count, 2)
+            redact.assert_not_called()
+
     async def test_queue_capacity_and_restart_backlog_are_bounded(self):
         with patch.object(tm.config, 'MAX_QUEUED_TASKS', 3, create=True), patch.object(tm, '_run', new=AsyncMock()):
             for _ in range(3):

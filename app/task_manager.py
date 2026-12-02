@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import WebSocket
 
-from . import config, script_registry
+from . import activity, config, script_registry
 from .progress import parse_progress
 from .weibo_policy import REASONS as WEIBO_SKIP_REASONS
 from .redaction import REDACTED, redact_text, redact_value, redact_task_metadata
@@ -79,6 +79,10 @@ async def _ws_sender(ws, queue):
 
 async def broadcast(message):
     """Never let a slow tab block process pipes; reconnect recovers from SQLite."""
+    if message.get('type') in ('task_update', 'activity_changed'):
+        activity.changed.set()
+    if not WS_CLIENTS:
+        return
     message = redact_value(message)
     for ws in list(WS_CLIENTS):
         queue = _ws_queues.get(ws)

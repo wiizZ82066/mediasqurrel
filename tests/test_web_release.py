@@ -116,6 +116,56 @@ class WebReleaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('recording', await self.service.render('/api/activity'))
         self.assertEqual(self.service.active.bundle.version, self.initial['web'])
 
+    async def test_idle_websocket_keeps_version_while_worker_sleeps_and_concurrent_calls_wake_it_once(self):
+        generation = await self.service.pin(self.initial['web'])
+        process = generation.worker.process
+        with patch.object(web_release, 'WEB_WORKER_IDLE_SECONDS', 0):
+            self.service.arm_idle_timer(generation)
+
+            async def parked():
+                while generation.worker is not None:
+                    await asyncio.sleep(.01)
+
+            await asyncio.wait_for(parked(), 3)
+        await asyncio.gather(*self.service.finishing)
+        self.assertFalse(process.is_alive())
+        self.assertIs(self.service.active, generation)
+        self.assertEqual(generation.readers, 1)
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def snapshot(_source):
+            started.set()
+            await release.wait()
+            return {'counts': {'recording': 1}, 'recordings': []}
+
+        with patch.object(web_release, 'snapshot', snapshot), \
+                patch.object(web_release, '_open_worker', wraps=web_release._open_worker) as opened:
+            requests = asyncio.gather(*(self.service.render('/api/activity', self.initial['web']) for _ in range(2)))
+            try:
+                await asyncio.wait_for(started.wait(), 6)
+                self.service.park_idle_worker(generation)
+                self.assertIsNotNone(generation.worker)
+            finally:
+                release.set()
+                results = await requests
+            opened.assert_called_once()
+        self.assertEqual([result['recording'] for result in results], [1, 1])
+        self.assertEqual(self.service.health()['code_signature'], self.initial['code_signature'])
+        self.service.unpin(generation)
+
+    async def test_parked_previous_page_can_wake_after_a_publish_and_a_rollback(self):
+        previous = await self.service.pin(self.initial['web'])  # An open tab's event socket.
+        self.service.park_idle_worker(previous)
+        await self.service.publish(self.build('b')['code_signature'])
+        self.assertIsNone(previous.worker)
+        self.assertIn('recording', await self.service.render('/api/activity', self.initial['web']))
+        self.service.park_idle_worker(previous)
+        await self.service.rollback()
+        self.assertIs(self.service.active, previous)
+        self.assertIn('recording', await self.service.render('/api/activity'))
+        self.service.unpin(previous)
+
     async def test_core_update_waits_for_owner_and_rechecks_source_before_restart(self):
         restarted = asyncio.Event()
         busy = ['录播正在进行']

@@ -1,6 +1,6 @@
 """Switch compatible web generations without replacing the owner of tasks, recordings or SQLite."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hmac
 from importlib import import_module
 import json
@@ -17,6 +17,7 @@ from .archive import atomic_write_text
 from .web_worker import WebWorker, WebWorkerError, check_contract
 
 manager = None
+WEB_WORKER_IDLE_SECONDS = 60
 
 
 def directory(source_id):
@@ -30,8 +31,7 @@ def check_core():
     import_module('app.main')  # Import every candidate route without running lifespan.
     identity = runtime.release_identity()
     bundle = web_bundle.stage(directory(identity['source_id']), Path(config.SOURCE_DIR), identity)
-    probe = Generation.open(bundle)
-    probe.worker.close()
+    _open_worker(bundle).close()
     database = Path(config.DB_PATH).resolve()
     with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
@@ -79,22 +79,39 @@ def busy_reason():
     return ''
 
 
+def _open_worker(bundle):
+    worker = WebWorker(bundle.code, bundle.api_hash)
+    try:
+        check_contract(worker)
+    except BaseException:
+        worker.close()
+        raise
+    return worker
+
+
 @dataclass
 class Generation:
     bundle: web_bundle.Bundle
-    worker: WebWorker
+    worker: WebWorker | None
     readers: int = 0
     retired: bool = False
+    calls: int = 0
+    idle_timer: asyncio.TimerHandle | None = None
+    wake_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @classmethod
     def open(cls, bundle):
-        worker = WebWorker(bundle.code, bundle.api_hash)
-        try:
-            check_contract(worker)
-        except BaseException:
-            worker.close()
-            raise
-        return cls(bundle, worker)
+        return cls(bundle, _open_worker(bundle))
+
+    async def worker_for_request(self):
+        if self.worker is None:
+            async with self.wake_lock:
+                if self.worker is None:
+                    try:
+                        self.worker = await asyncio.to_thread(_open_worker, self.bundle)
+                    except (ValueError, RuntimeError, OSError) as error:
+                        raise WebWorkerError('网页接口进程未能重新启动') from error
+        return self.worker
 
 
 class Releases:
@@ -163,6 +180,7 @@ class Releases:
             self.state, self.message = 'rolled_back', '网页校验失败，已恢复上一个可用版本。'
         self.requested = self.boot['web']
         self.generations[self.active.bundle.version] = self.active
+        self.arm_idle_timer(self.active)
         self.save(self.active.bundle.version, self.previous, self.requested)
         atomic_write_text(self.base / 'launcher.key', self.token)
         (self.base / 'launcher.key').chmod(0o600)
@@ -178,12 +196,36 @@ class Releases:
         task.add_done_callback(finished)
         return task
 
+    def arm_idle_timer(self, generation):
+        if generation.idle_timer:
+            generation.idle_timer.cancel()
+            generation.idle_timer = None
+        if not (self.closing or generation.retired or generation.calls) and generation.worker:
+            generation.idle_timer = asyncio.get_running_loop().call_later(
+                WEB_WORKER_IDLE_SECONDS, self.park_idle_worker, generation)
+
+    def park_idle_worker(self, generation):
+        # A WebSocket pins the version, even in a hidden tab. Only an HTTP
+        # render needs the child. Preserve the rollback path for a crashed child.
+        if (not self.closing and not generation.calls and generation.worker
+                and generation.worker.process.is_alive()):
+            self.close_worker(generation)
+        generation.idle_timer = None
+
+    def close_worker(self, generation):
+        if generation.idle_timer:
+            generation.idle_timer.cancel()
+            generation.idle_timer = None
+        worker, generation.worker = generation.worker, None
+        if worker:
+            self.track(asyncio.create_task(asyncio.to_thread(worker.close)))
+
     def retire(self, generation):
         if generation is not self.active and not generation.readers and not generation.retired:
             generation.retired = True
             if self.generations.get(generation.bundle.version) is generation:
                 self.generations.pop(generation.bundle.version)
-            self.track(asyncio.create_task(asyncio.to_thread(generation.worker.close)))
+            self.close_worker(generation)
 
     def switch(self, candidate, requested):
         old = self.active
@@ -193,11 +235,12 @@ class Releases:
             self.retire(candidate)
             raise
         pinned = self.generations.get(candidate.bundle.version)
-        if pinned and pinned.worker.process.is_alive():
+        if pinned and (pinned.worker is None or pinned.worker.process.is_alive()):
             self.retire(candidate)
             candidate = pinned
         self.active, self.previous, self.requested = candidate, old.bundle.version, requested
         self.generations[candidate.bundle.version] = candidate
+        self.arm_idle_timer(candidate)
         self.retire(old)
 
     async def rollback(self, failed=None):
@@ -210,6 +253,7 @@ class Releases:
                 replacement = await self.open(self.active.bundle.version)
                 self.active = replacement
                 self.generations[replacement.bundle.version] = replacement
+                self.arm_idle_timer(replacement)
                 self.retire(failed)
                 return
             if not self.previous or self.previous == self.active.bundle.version:
@@ -219,16 +263,22 @@ class Releases:
             self.state, self.message = 'rolled_back', '已切回上一版网页和接口，刷新页面即可使用。'
 
     async def execute(self, generation, path):
+        generation.calls += 1
         try:
-            source = generation.worker.routes.get(path)
+            worker = await generation.worker_for_request()
+            source = worker.routes.get(path)
             if source is None:
                 raise HTTPException(404, '网页接口不存在')
             data = await snapshot(source)
-            return await asyncio.to_thread(generation.worker.call, path, data)
+            return await asyncio.to_thread(worker.call, path, data)
         finally:
+            generation.calls -= 1
             self.unpin(generation)
+            self.arm_idle_timer(generation)
 
     async def pin(self, version):
+        if self.closing:
+            raise HTTPException(503, '后台正在退出')
         generation = self.generations.get(version) if version else self.active
         if not generation and version == self.previous:
             async with self.lock:
@@ -236,6 +286,7 @@ class Releases:
                 if generation is None and version == self.previous:
                     generation = await self.open(version)
                     self.generations[version] = generation
+                    self.arm_idle_timer(generation)
         if not generation:
             raise HTTPException(409, '当前标签页版本已过期，请刷新页面')
         generation.readers += 1
@@ -331,7 +382,9 @@ class Releases:
             await asyncio.gather(*list(self.finishing), return_exceptions=True)
         workers = list({id(g): g for g in [*self.generations.values(), self.active] if g}.values())
         for generation in workers:
-            await asyncio.to_thread(generation.worker.close)
+            self.close_worker(generation)
+        if self.finishing:
+            await asyncio.gather(*self.finishing, return_exceptions=True)
         self.generations.clear()
 
 

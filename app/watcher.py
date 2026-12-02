@@ -12,7 +12,7 @@ from pathlib import Path
 import threading
 from typing import Callable, Optional
 
-from . import config, db, subscription_store, scheduling, subscription_filters
+from . import activity, config, db, subscription_store, scheduling, subscription_filters
 import json
 from .redaction import redact_text
 
@@ -378,6 +378,7 @@ async def _scan_guarded(sub, trigger, *, join_running=False):
         return {'sub_id': sub_id, 'platform': sub['platform'], 'blogger_id': sub['blogger_id'],
                 'new_items': [], 'error': None, 'already_running': True}
     _SCANNING.add(sub_id)
+    activity.changed.set()
     future = _SCAN_FUTURES[sub_id] = asyncio.get_running_loop().create_future()
     cancel = _SCAN_CANCEL_EVENTS[sub_id] = threading.Event()
     task = asyncio.current_task()
@@ -401,6 +402,7 @@ async def _scan_guarded(sub, trigger, *, join_running=False):
         raise
     finally:
         _SCANNING.discard(sub_id)
+        activity.changed.set()
         _SCAN_FUTURES.pop(sub_id, None)
         _SCAN_CANCEL_EVENTS.pop(sub_id, None)
         _SCAN_TASKS.discard(task)

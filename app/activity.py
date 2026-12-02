@@ -1,9 +1,14 @@
-"""Small shared snapshot for the tray and visible browser pages. No storage or network access."""
+"""In-memory activity shared by the tray and visible browser pages."""
 
-from . import live_service, task_manager, watcher
+import threading
+
+# The server and tray have different event loops. Bursts need just one refresh.
+changed = threading.Event()
 
 
 def counts():
+    from . import live_service, task_manager, watcher
+
     tasks = tuple(task_manager.TASKS.values())
     return {
         'running': sum(t.get('status') == 'running' for t in tasks),
