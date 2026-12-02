@@ -98,7 +98,7 @@ def stage(base, source, identity):
         for name, expected in files.items():
             src = child(dist, name)
             # Match the public surface of the source launcher. Never serve the manifest or Python source.
-            if not (name in ('index.html', 'squirrel.svg') or name.startswith(('assets/', 'licenses/'))):
+            if not (name in ('index.html', 'squirrel.png', 'squirrel.svg') or name.startswith(('assets/', 'licenses/'))):
                 raise ValueError('构建含未声明的公开资源')
             shared = name.startswith('assets/')
             dest = child(base, name) if shared else child(bundle / 'public', name)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from . import config, media_library, task_manager, watcher, library_service
 from .library_api import router as library_router
@@ -681,9 +681,17 @@ if runtime.web_publishing or (os.path.isfile(os.path.join(_DIST, 'index.html')) 
     async def serve_license(name: str):
         return public_file('licenses/' + name)
 
-    @app.get('/squirrel.svg')
+    @app.api_route('/squirrel.png', methods=['GET', 'HEAD'])
     def serve_logo():
-        return public_file('squirrel.svg', media_type='image/svg+xml')
+        return public_file('squirrel.png', media_type='image/png', headers={'Cache-Control': 'no-cache'})
+
+    @app.get('/squirrel.svg', include_in_schema=False)
+    def serve_legacy_logo():
+        # A rolled-back web release can still reference its own SVG.
+        try:
+            return public_file('squirrel.svg', media_type='image/svg+xml')
+        except HTTPException:
+            return RedirectResponse('/squirrel.png', status_code=307)
 
     @app.get("/")
     async def serve_index():
@@ -697,7 +705,7 @@ if runtime.web_publishing or (os.path.isfile(os.path.join(_DIST, 'index.html')) 
     async def spa_fallback(request, exc):
         path = request.url.path
         if (
-            not path.startswith(("/api", "/media", "/assets", "/licenses", "/ws", "/squirrel.svg"))
+            not path.startswith(("/api", "/media", "/assets", "/licenses", "/ws", "/squirrel.svg", "/squirrel.png"))
             and not path.startswith("/docs")
             and "text/html" in request.headers.get("accept", "")
         ):

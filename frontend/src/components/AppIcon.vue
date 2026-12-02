@@ -2,16 +2,9 @@
 defineProps({ name: { type: String, required: true }, size: { type: [Number, String], default: 22 } })
 </script>
 <template>
-  <svg :width="size" :height="size" viewBox="0 0 48 48" fill="none" aria-hidden="true" class="app-icon" stroke-linecap="round" stroke-linejoin="round">
-    <g v-if="name === 'brand'">
-      <path d="M25 39C6 47 1 30 6 19 10 10 22 8 24 17 26 26 13 29 13 20 8 30 18 34 24 27" fill="#ce8751"/>
-      <path d="M25 14 25 5 33 11 39 10 42 18 37 25 37 35 41 40 23 40 22 29 18 25 21 17Z" fill="#a45b34"/>
-      <path d="M31 23C26 25 26 34 31 37H36L35 25Z" fill="#f4d5ae"/>
-      <path d="m26 8 4 5-4 2" fill="#edb184"/><circle cx="35" cy="17" r="2" fill="#322a28"/>
-      <path d="m40 20 4 1-4 3" fill="#322a28"/><path d="M29 29h8" stroke="#a45b34" stroke-width="3"/>
-      <path d="M34 29c0-5 7-5 7 0 0 4-3 6-3 6s-4-2-4-6" fill="#dea654"/><path d="M34 28h7" stroke="#735439" stroke-width="3"/>
-    </g>
-    <g v-else-if="name === 'home'" stroke="#648cca" stroke-width="3"><path d="m5 22 19-16 19 16"/><path d="M10 20v21h28V20L24 9Z" fill="#e1eaf7"/><path d="M20 41V28h8v13" fill="#a5c1e7"/></g>
+  <img v-if="name === 'brand'" src="/squirrel.png" :width="size" :height="size" alt="" aria-hidden="true" class="app-icon"/>
+  <svg v-else :width="size" :height="size" viewBox="0 0 48 48" fill="none" aria-hidden="true" class="app-icon" stroke-linecap="round" stroke-linejoin="round">
+    <g v-if="name === 'home'" stroke="#648cca" stroke-width="3"><path d="m5 22 19-16 19 16"/><path d="M10 20v21h28V20L24 9Z" fill="#e1eaf7"/><path d="M20 41V28h8v13" fill="#a5c1e7"/></g>
     <g v-else-if="name === 'download'" stroke="#2779c9" stroke-width="3.5"><path d="M7 29v10h34V29" fill="#d9eaf8"/><path d="M24 7v24m-9-9 9 9 9-9"/></g>
     <g v-else-if="name === 'tasks'" stroke="#9070bc" stroke-width="3"><rect x="9" y="9" width="30" height="33" rx="5" fill="#eee5f8"/><rect x="17" y="5" width="14" height="8" rx="3" fill="#d2bce9"/><path d="m16 23 3 3 5-6m3 4h5m-16 9h16"/></g>
     <g v-else-if="name === 'library' || name === 'image'" stroke="#438f73" stroke-width="3"><rect x="6" y="8" width="36" height="32" rx="5" fill="#def0e4"/><circle cx="16" cy="19" r="4" fill="#f6cc73" stroke="none"/><path d="m7 35 11-10 8 6 7-11 8 14" fill="#94c8af"/></g>

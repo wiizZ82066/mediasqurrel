@@ -1,4 +1,4 @@
-# <img src="docs/images/logo.svg" width="40" height="40" align="absmiddle" alt="松鼠 Logo"> Media Squirrel
+# <img src="docs/images/logo.png" width="40" height="40" align="absmiddle" alt="松鼠 Logo"> Media Squirrel
 
 **把微博与抖音内容存到本机，按作者和时间整理成自己的媒体库。**
 
