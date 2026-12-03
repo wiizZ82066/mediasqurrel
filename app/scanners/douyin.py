@@ -1,6 +1,6 @@
 """Douyin post collection, with pinned-aware overlap and explicit limits."""
 import re
-from .. import account_status, douyin_auth, watcher
+from .. import douyin_auth, platform_worker, watcher
 from ..browser import skip_preview_assets, stealth_context
 from .common import collect_browser, published_at, run_sync_scan
 from ..douyin_content import source_url
@@ -36,7 +36,7 @@ def page_restriction(payload):
         return 'guest_preview'
 
 
-def _scan_sync(sub):
+def _scan_sync(sub, checkpoint):
     sec_uid = str(sub['blogger_id']).strip()
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', sec_uid):
         raise ValueError('抖音订阅sec_uid格式无效')
@@ -51,8 +51,7 @@ def _scan_sync(sub):
 
     def collected(page, result, collector):
         if result['coverage']['reason'] == 'guest_preview':
-            if douyin_auth.record_scan_session(revision, guest=True):
-                account_status.wake('douyin')
+            checkpoint(revision, guest=True)
             return
         if not revision or not result['coverage']['complete']:
             return
@@ -72,8 +71,7 @@ def _scan_sync(sub):
                 cookies = page.context.cookies()
             except Exception:
                 return
-            if douyin_auth.record_scan_session(revision, verified_cookies=cookies):
-                account_status.wake('douyin')
+            checkpoint(revision, verified_cookies=cookies)
 
     def launch(p):
         try:
@@ -89,6 +87,6 @@ def _scan_sync(sub):
     return result
 
 def scan(sub):
-    return run_sync_scan(_scan_sync, sub)
+    return run_sync_scan(platform_worker.scan, {**sub, 'platform': 'douyin'})
 
 watcher.register_scanner('douyin', scan)

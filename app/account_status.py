@@ -6,7 +6,7 @@ import time
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-from . import douyin_auth, weibo_auth
+from . import douyin_auth, platform_worker, weibo_auth
 
 INTERVAL = 30 * 60
 RETRY = 5 * 60
@@ -182,7 +182,7 @@ async def _run(platform, event, stop):
         current = _current(session, previous, now)
         if session.saved and session.version and not _remaining(current, now):
             try:
-                result = await asyncio.to_thread(_verify, platform, stop)
+                result = await asyncio.to_thread(platform_worker.verify_account, platform, stop)
             except Exception:
                 result = 'unknown'
             if stop.is_set():

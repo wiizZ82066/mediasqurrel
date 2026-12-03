@@ -17,6 +17,11 @@ import threading
 import webbrowser
 
 
+if __name__ == '__main__' and getattr(sys, 'frozen', False):
+    from multiprocessing import freeze_support
+    freeze_support()
+
+
 _BACKGROUND = __name__ == '__main__' and os.name == 'nt' and (
     '--background-child' in sys.argv or Path(sys.executable).name.lower() == 'pythonw.exe')
 _STARTUP_LOG = None

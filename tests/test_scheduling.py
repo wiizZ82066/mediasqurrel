@@ -140,7 +140,7 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
             return {r['id']: r['next_due'] for r in sch.list_schedules(self.sub['id'])}
 
         following = clocks()
-        with (patch.dict(watcher.SCANNERS, weibo=weibo.scan), patch.object(weibo, 'BrowserSession') as session):
+        with (patch.dict(watcher.SCANNERS, weibo=weibo._scan_sync), patch.object(weibo, 'BrowserSession') as session):
             client = session.return_value.__enter__.return_value
             client.profile.side_effect = WeiboAccessError('微博拒绝访问博主资料（HTTP 403）', 'platform_limited', http_status=403)
             result = await watcher.scan_sub(self.sub, group['trigger'])

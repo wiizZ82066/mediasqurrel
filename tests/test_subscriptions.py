@@ -158,7 +158,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
             collector.accept(next(pages))
             return collector.result()
         with patch.object(douyin, 'collect_browser', side_effect=collect), \
-                patch.dict(watcher.SCANNERS, douyin=douyin.scan):
+                patch.dict(watcher.SCANNERS, douyin=lambda sub: douyin._scan_sync(sub, self.fail)):
             first = await watcher.scan_sub(sub)
             self.assertIn('尚未建立基线', first['error'])
             self.assertTrue(scheduling.scan_options(sub['id'])['baseline'])

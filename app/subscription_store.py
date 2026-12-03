@@ -231,7 +231,7 @@ def list_items(sub_id, *, limit=20, offset=0):
 def needs_filter_text(sub, item_ids):
     """Only unseen/retryable records may need extra platform detail requests."""
     needed = set(item_ids)
-    with db.connect() as conn:
+    with db.connect(existing=True) as conn:
         for identity in item_ids:
             row = conn.execute('SELECT status FROM subscription_items WHERE platform=? AND blogger_id=? AND item_id=?',
                                (sub['platform'], sub['blogger_id'], identity)).fetchone()
@@ -242,7 +242,7 @@ def needs_filter_text(sub, item_ids):
 
 def pending_filter_items(sub, limit=10):
     """Resume incomplete-text checks even after a post leaves the list window."""
-    with db.connect() as conn:
+    with db.connect(existing=True) as conn:
         rows = conn.execute("SELECT item_id,title,params_json,script_id,content_json FROM subscription_items "
                             "WHERE platform=? AND blogger_id=? AND status='pending_filter' "
                             "ORDER BY updated_at,item_id LIMIT ?", (sub['platform'], sub['blogger_id'], limit)).fetchall()

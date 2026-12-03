@@ -1,7 +1,7 @@
 """Weibo profile + explicit bounded pagination in a browser visitor context."""
 import re
 
-from .. import watcher
+from .. import platform_worker, watcher
 from ..browser import skip_preview_assets
 from ..redaction import redact_text
 from ..content_text import weibo_post_text, html_to_text
@@ -169,7 +169,7 @@ def _scan_sync(sub):
 
 
 def scan(sub):
-    return run_sync_scan(_scan_sync, sub)
+    return run_sync_scan(platform_worker.scan, {**sub, 'platform': 'weibo'})
 
 
 watcher.register_scanner('weibo', scan)

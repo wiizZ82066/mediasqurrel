@@ -134,7 +134,7 @@ class BackgroundAccountTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_service_checks_while_no_settings_page_is_open(self):
         local = lambda platform: account_status.LocalSession('v1', platform == 'weibo')
-        with patch.object(account_status, '_local', side_effect=local), patch.object(account_status, '_verify', return_value='expired') as verify:
+        with patch.object(account_status, '_local', side_effect=local), patch.object(account_status.platform_worker, 'verify_account', return_value='expired') as verify:
             self.assertEqual(account_status.snapshot()['items']['weibo']['status'], 'pending')
             account_status.start()
             await self.wait_result('weibo', 'expired')
@@ -147,7 +147,7 @@ class BackgroundAccountTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_network_failure_does_not_revoke_verified_session_or_expose_credentials(self):
         local = lambda platform: account_status.LocalSession('v2', platform == 'douyin', True)
-        with patch.object(account_status, '_local', side_effect=local), patch.object(account_status, '_verify', side_effect=TimeoutError):
+        with patch.object(account_status, '_local', side_effect=local), patch.object(account_status.platform_worker, 'verify_account', side_effect=TimeoutError):
             account_status.start()
             await self.wait_result('douyin', 'unknown')
             item = account_status.snapshot()['items']['douyin']
@@ -164,7 +164,7 @@ class BackgroundAccountTests(unittest.IsolatedAsyncioTestCase):
                 slow.wait(3)
             return 'signed_in'
         with patch.object(account_status, '_local', return_value=account_status.LocalSession('v1', True)), \
-                patch.object(account_status, '_verify', side_effect=verify) as probe:
+                patch.object(account_status.platform_worker, 'verify_account', side_effect=verify) as probe:
             account_status.start()
             try:
                 await self.wait_result('weibo', 'signed_in')
@@ -189,7 +189,7 @@ class BackgroundAccountTests(unittest.IsolatedAsyncioTestCase):
                 release.wait(3)
             return 'expired'
         with patch.object(account_status, '_local', side_effect=sessions.__getitem__), \
-                patch.object(account_status, '_verify', side_effect=verify) as probe, \
+                patch.object(account_status.platform_worker, 'verify_account', side_effect=verify) as probe, \
                 patch('app.task_manager.broadcast', side_effect=published):
             account_status.start()
             await self.wait_result('douyin', 'expired')
@@ -210,7 +210,7 @@ class BackgroundAccountTests(unittest.IsolatedAsyncioTestCase):
         now = time.time()
         session = account_status.LocalSession('rotated', True, False, now - 20)
         with patch.object(account_status, '_local', side_effect=lambda p: session if p == 'douyin' else account_status.LocalSession(None, False)), \
-                patch.object(account_status, '_verify', return_value='expired') as probe:
+                patch.object(account_status.platform_worker, 'verify_account', return_value='expired') as probe:
             self.assertEqual(account_status.snapshot()['items']['douyin']['status'], 'signed_in')
             account_status.start()
             await asyncio.sleep(.02)
