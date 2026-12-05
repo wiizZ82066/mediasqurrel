@@ -5,6 +5,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 import smtplib
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 
-from app import archive, catalog, config, db, mail_delivery as delivery, mail_media as media, mail_store as store
+from app import archive, catalog, config, db, mail_delivery as delivery, mail_media as media, mail_store as store, mail_weibo
 from app.task_store import TaskStore
 
 
@@ -36,13 +37,13 @@ class MailDeliveryTests(unittest.TestCase):
         self.task = self.create_work()
         self.client = MagicMock()
         self.client.esmtp_features = {'size': '20000000'}
+        self.client.noop.return_value = (250, b'OK')
         self.client.sendmail.return_value = {}
         transport = patch.object(delivery, 'open_smtp', return_value=self.client)
-        transport.start()
+        self.open_client = transport.start()
         self.addCleanup(transport.stop)
-        closing = patch.object(delivery, '_closing')
-        self.closed = closing.start()
-        self.closed.is_set.return_value = False
+        closing = patch.object(delivery, '_closing', threading.Event())
+        closing.start()
         self.addCleanup(closing.stop)
 
     def save(self, recipient='target@qq.com', enabled=True):
@@ -247,7 +248,7 @@ class MailDeliveryTests(unittest.TestCase):
         self.assertEqual(self.deliver_next()['state'], 'sent')
 
     def test_partial_delivery_resumes_at_first_unaccepted_envelope(self):
-        # Lower SMTP SIZE so that the attachments need separate envelopes.
+        # A multipart delivery already planned by a previous version must resume unchanged.
         folder = Path(self.task['output_dir'])
         names = ['photo/01.jpg', 'live/01.mov']
         for name in names:
@@ -256,6 +257,7 @@ class MailDeliveryTests(unittest.TestCase):
         self.client.esmtp_features['size'] = '650000'
         self.client.sendmail.side_effect = [{}, smtplib.SMTPDataError(552,b'size')]
         store.capture(self.task)
+        store.update(self.task['id'], total=2, wire_limit=650000)
         result = self.deliver_next()
         self.assertEqual((result['state'], result['done'], result['total']), ('failed',1,2))
         store.retry(result['id'], False)
@@ -264,6 +266,134 @@ class MailDeliveryTests(unittest.TestCase):
         envelopes = [BytesParser(policy=policy.default).parsebytes(call.args[2]) for call in self.client.sendmail.call_args_list]
         self.assertNotEqual(envelopes[0]['Message-ID'], envelopes[1]['Message-ID'])
         self.assertEqual(envelopes[1]['Message-ID'], envelopes[2]['Message-ID'])
+
+    def test_weibo_keeps_every_original_at_the_exact_negotiated_size_even_above_twenty_files(self):
+        root = Path(self.task['output_dir'])
+        payloads = {f'{n:02d}.jpg': os.urandom(6500) for n in range(1, 24)}
+        paths = []
+        for name, data in payloads.items():
+            path = root / 'photo' / name
+            path.write_bytes(data)
+            paths.append(path)
+        work = media.Work('作者', '微博', '原文长一些 😊' * 900, tuple(paths))
+        store.capture(self.task)
+        job, pref = store.claim()
+        with media.workspace() as scratch:
+            full = delivery.build_message(work, list(media.originals(work, scratch)), (), job,
+                                          pref['sender'], pref['recipient'], 1, 1)
+            limit = len(full.as_bytes())
+        self.client.esmtp_features['size'] = str(limit)
+        with patch.object(store, 'LIMIT', 100000), patch.object(media, 'resolve', return_value=work), \
+                patch.object(mail_weibo, '_image_copy', side_effect=AssertionError):
+            delivery.deliver(job, pref)
+        self.client.sendmail.assert_called_once()
+        data = self.client.sendmail.call_args.args[2]
+        self.assertEqual(len(data), limit)
+        msg = BytesParser(policy=policy.default).parsebytes(data)
+        attached = {p.get_filename(): p.get_payload(decode=True) for p in msg.iter_attachments()}
+        self.assertEqual(attached.pop('作品正文.txt').decode(), work.text)
+        self.assertEqual(attached, payloads)
+
+    def test_weibo_keeps_photos_first_and_reconnects_before_sending_a_single_complete_post(self):
+        folder = Path(self.task['output_dir'])
+        photo, movie = folder/'photo'/'01.jpg', folder/'live'/'01.mov'
+        photo.write_bytes(os.urandom(12000))
+        movie.write_bytes(os.urandom(150000))
+        original_photo, original_movie = photo.read_bytes(), movie.read_bytes()
+        work = media.Work('作者', '微博', '正文', (photo, movie))
+        self.client.esmtp_features['size'] = '100000'
+        self.client.noop.side_effect = smtplib.SMTPServerDisconnected()
+        next_client = MagicMock(esmtp_features={'size':'100000'})
+        next_client.sendmail.return_value = {}
+        self.open_client.side_effect = [self.client, next_client]
+
+        def copy_video(part, target, dest, stop):
+            dest.write_bytes(b'playable-copy')
+            return media.Attachment(dest, '01.mov（邮件版）.mp4', 0, dest.stat().st_size, 'video/mp4')
+
+        with patch.object(media, 'resolve', return_value=work), patch.object(mail_weibo, '_video_copy', copy_video), \
+                patch.object(mail_weibo, '_image_copy', side_effect=AssertionError):
+            store.capture(self.task)
+            receipt = self.deliver_next()
+        self.assertEqual((receipt['state'],receipt['done'],receipt['total']), ('sent',1,1))
+        self.client.sendmail.assert_not_called()
+        next_client.sendmail.assert_called_once()
+        msg = BytesParser(policy=policy.default).parsebytes(next_client.sendmail.call_args.args[2])
+        self.assertIn('邮件版', msg.get_body().get_content())
+        self.assertEqual([p.get_payload(decode=True) for p in msg.iter_attachments()], [original_photo,b'playable-copy'])
+        self.assertEqual((photo.read_bytes(),movie.read_bytes()), (original_photo,original_movie))
+        self.assertFalse(list((Path(config.CACHE_DIR)/'mail-attachments').glob('job-*')))
+
+    def test_weibo_oversized_image_only_post_keeps_small_original_and_a_decodable_copy(self):
+        from io import BytesIO
+        from PIL import Image
+        root = Path(self.task['output_dir'])
+        big = root/'photo'/'big.png'
+        Image.frombytes('RGB',(512,512),os.urandom(512*512*3)).save(big)
+        before = big.read_bytes()
+        small = root/'photo'/'01.jpg'
+        work = media.Work('作者', '微博', '两张图', (big, small))
+        self.client.esmtp_features['size'] = '80000'
+        with patch.object(media, 'resolve', return_value=work):
+            store.capture(self.task)
+            self.assertEqual(self.deliver_next()['state'], 'sent')
+        self.client.sendmail.assert_called_once()
+        raw = self.client.sendmail.call_args.args[2]
+        self.assertLessEqual(len(raw),80000)
+        a,b = list(BytesParser(policy=policy.default).parsebytes(raw).iter_attachments())
+        with Image.open(BytesIO(a.get_payload(decode=True))) as im:
+            im.verify()
+        self.assertEqual(b.get_payload(decode=True),small.read_bytes())
+        self.assertEqual(big.read_bytes(),before)
+
+    def test_weibo_never_sends_a_partial_post_when_a_copy_fails_or_shutdown_interrupts_it(self):
+        folder = Path(self.task['output_dir'])
+        path = folder/'live'/'01.mov'
+        path.write_bytes(b'x'*30000)
+        self.client.esmtp_features['size'] = '10000'
+        work = media.Work('作者', '微博', '正文', (path,))
+        store.capture(self.task)
+        with patch.object(media, 'resolve', return_value=work), \
+                patch.object(mail_weibo, '_video_copy', side_effect=mail_weibo.PreparationStopped):
+            self.assertEqual(self.deliver_next()['state'], 'queued')
+        with patch.object(media, 'resolve', return_value=work), \
+                patch.object(mail_weibo, '_video_copy', side_effect=ValueError):
+            failed = self.deliver_next()
+        self.assertEqual((failed['state'], failed['done']), ('failed', 0))
+        self.assertIn('一封邮件', failed['reason'])
+        self.client.sendmail.assert_not_called()
+        self.assertFalse(list((Path(config.CACHE_DIR)/'mail-attachments').glob('job-*')))
+
+    def test_weibo_resizes_only_after_an_explicit_size_refusal_and_keeps_the_audio_and_duration(self):
+        from app import live_merge, live_recorder
+        root = Path(self.task['output_dir'])
+        movie, photo = root/'live'/'01.mov', root/'photo'/'01.jpg'
+        subprocess.run([live_recorder.ffmpeg_exe(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+                        '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=25', '-f', 'lavfi', '-i', 'sine=frequency=440',
+                        '-t', '1.2', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-c:a', 'pcm_s16le', str(movie)],
+                       capture_output=True, check=True, timeout=30, creationflags=live_recorder.CREATE_HIDDEN)
+        work = media.Work('作者', '微博', '有声 Live', (photo, movie))
+        self.client.sendmail.side_effect = [smtplib.SMTPDataError(552, b'5.3.4 message too large'), {}]
+        with patch.object(media, 'resolve', return_value=work):
+            store.capture(self.task)
+            self.assertEqual(self.deliver_next()['state'], 'queued')
+            store.update(self.task['id'], due=0)
+            receipt = self.deliver_next()
+        self.assertEqual((receipt['state'], receipt['total'], receipt['done']), ('sent', 1, 1), receipt['reason'])
+        first, accepted = [BytesParser(policy=policy.default).parsebytes(call.args[2])
+                           for call in self.client.sendmail.call_args_list]
+        self.assertEqual(first['Message-ID'], accepted['Message-ID'])
+        self.assertEqual(list(first.iter_attachments())[1].get_payload(decode=True), movie.read_bytes())
+        image, video = list(accepted.iter_attachments())
+        self.assertEqual(image.get_payload(decode=True), photo.read_bytes())
+        self.assertEqual(video.get_content_type(), 'video/mp4')
+        copy = root/'verify.mp4'
+        copy.write_bytes(video.get_payload(decode=True))
+        original_duration, _ = live_merge.probe(movie)
+        duration, ((codec, _), audio) = live_merge.probe(copy)
+        self.assertEqual(codec, 'h264')
+        self.assertEqual(audio[0], 'aac')
+        self.assertAlmostEqual(duration, original_duration, delta=.08)
 
     def test_unclean_shutdown_and_full_byte_coverage_for_oversize_files(self):
         store.capture(self.task)

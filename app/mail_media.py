@@ -195,31 +195,39 @@ def video_parts(path, budget, scratch):
     return []
 
 
-def batches(work, wire_limit, scratch):
-    # MIME base64 expands in 76-character lines. Also reserve headers and the bounded mail body.
-    budget = (wire_limit - 192 * 1024) * 70 // 100
-    if budget < 64 * 1024:
-        raise ValueError('邮箱公布的邮件容量太小，无法可靠投递附件。')
-    groups, current, used = [], [], 0
-    fingerprint = hashlib.sha256()
-    volumes = set()
+def originals(work, scratch):
     inputs = list(work.paths)
-    text_path = None
     if len(work.text) > 4000:
         text_path = Path(scratch) / '作品正文.txt'
         text_path.write_bytes(work.text.encode('utf-8'))
         inputs.insert(0, text_path)
     names = Counter(p.name.casefold() for p in inputs)
     for i, path in enumerate(inputs, 1):
-        stat = path.stat()
         name = clean_line(path.name, 150)
         if names[path.name.casefold()] > 1:
             name = f'{i:02d}-{name}'
+        mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        yield Attachment(path, name, 0, path.stat().st_size, mime)
+
+
+def batches(work, wire_limit, scratch):
+    # Existing multipart jobs must retain their original names, byte boundaries and fingerprint.
+    budget = (wire_limit - 192 * 1024) * 70 // 100
+    if budget < 64 * 1024:
+        raise ValueError('邮箱公布的邮件容量太小，无法可靠投递附件。')
+    groups, current, used = [], [], 0
+    fingerprint = hashlib.sha256()
+    volumes = set()
+    text_path = Path(scratch) / '作品正文.txt'
+    for i, original in enumerate(originals(work, scratch), 1):
+        path, name, mime = original.path, original.name, original.mime
+        stat = path.stat()
+        if stat.st_size != original.size:
+            raise ValueError('读取期间文件发生变化，请核对作品。')
         revision = hashlib.sha256(work.text.encode()).hexdigest() if path == text_path else stat.st_mtime_ns
         fingerprint.update(json.dumps([name, stat.st_size, revision], ensure_ascii=False).encode())
-        mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
         if stat.st_size <= budget:
-            parts = [Attachment(path, name, 0, stat.st_size, mime)]
+            parts = [original]
         else:
             segments = []
             if mime.startswith('video/'):

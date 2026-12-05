@@ -10,7 +10,7 @@ import time
 
 from . import config, db, mail_media, mail_recording
 
-LIMIT = 32 * 1024**2  # Encoded message ceiling; honour a smaller advertised SMTP SIZE.
+LIMIT = 32 * 1024**2  # Multipart ceiling and fallback when SMTP does not advertise SIZE.
 _ADDRESS = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}@(?:qq|foxmail)\.com', re.I)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS preferences(

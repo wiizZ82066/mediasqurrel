@@ -13,7 +13,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import config, mail_media, mail_store
+from . import config, mail_media, mail_store, mail_weibo
 
 _wake = None
 _worker = None
@@ -37,13 +37,16 @@ def _envelope(subject, job, sender, recipient, ordinal):
     return message
 
 
-def build_message(work, attachments, volumes, job, sender, recipient, ordinal, total):
+def build_message(work, attachments, volumes, job, sender, recipient, ordinal, total, *,
+                  copies=False, include_payload=True):
     prefix = '测试作品' if job['sample'] else '下载完成'
     batch = f'（{ordinal}/{total}）' if total > 1 else ''
     message = _envelope(f'{prefix}{batch} · {work.author} · {work.title}', job, sender, recipient, ordinal)
     lines = [f'{work.author} · {work.platform}', '', work.text[:4000] or work.title]
     if len(work.text) > 4000:
         lines.append('完整正文见附件「作品正文.txt」。')
+    if copies:
+        lines += ['', '标有「邮件版」的附件已缩小，其他附件均为原件。完整原件保存在媒体库。']
     if total > 1:
         lines += ['', f'这条作品分为 {total} 封，这是第 {ordinal} 封。带有“分段”的 MP4 可按编号独立播放。']
     if volumes:
@@ -53,7 +56,7 @@ def build_message(work, attachments, volumes, job, sender, recipient, ordinal, t
     message.set_content('\n'.join(lines)[:30000])
     for part in attachments:
         main, sub = part.mime.split('/', 1)
-        message.add_attachment(part.read(), maintype=main, subtype=sub, filename=part.name)
+        message.add_attachment(part.read() if include_payload else b'', maintype=main, subtype=sub, filename=part.name)
     return message
 
 
@@ -76,7 +79,21 @@ def failure(job, reason, *, retryable=False, uncertain=False):
                       reason=reason, attempts=attempts, due=time.time() + min(3600, 60 * 2 ** min(attempts - 1, 6)))
 
 
-def _messages(job, preferences, work, limit):
+def _weibo_message(work, scratch, limit, job, sender, recipient):
+    def message(parts, copies, include_payload):
+        return build_message(work, parts, (), job, sender, recipient, 1, 1,
+                             copies=copies, include_payload=include_payload)
+
+    def wire_size(parts, copies):
+        headers_and_body = message(parts, copies, False).as_bytes()
+        return len(headers_and_body) + sum(mail_weibo.payload_size(p.size) for p in parts)
+
+    originals = list(mail_media.originals(work, scratch))
+    parts, copies = mail_weibo.fit_attachments(originals, limit, scratch, wire_size, _closing)
+    return message(parts, copies, True)
+
+
+def _messages(job, preferences, work, limit, single_weibo):
     sender, recipient = preferences['sender'], preferences['recipient']
     if job.get('recording_body') is not None:
         message = _envelope('录播完成 · ' + job['caption'], job, sender, recipient, 1)
@@ -84,6 +101,10 @@ def _messages(job, preferences, work, limit):
         yield 1, 1, message
         return
     with mail_media.workspace() as scratch:
+        if single_weibo:
+            mail_store.update(job['id'], total=1, wire_limit=limit)
+            yield 1, 1, _weibo_message(work, scratch, limit, job, sender, recipient)
+            return
         groups, fingerprint, volumes = mail_media.batches(work, limit, scratch)
         if job['done'] and (fingerprint != job['fingerprint'] or job['total'] != len(groups)):
             raise ValueError('已发送部分附件后，作品或分件发生了变化。请核对已收到的附件。')
@@ -94,6 +115,14 @@ def _messages(job, preferences, work, limit):
                 return
             yield ordinal, len(groups), build_message(work, groups[ordinal - 1], volumes, job, sender,
                                                       recipient, ordinal, len(groups))
+
+
+def _wire_limit(client, single_weibo):
+    value = client.esmtp_features.get('size', '').strip()
+    advertised = int(value) if value.isdecimal() else 0
+    if not advertised:
+        return mail_store.LIMIT
+    return advertised if single_weibo else min(mail_store.LIMIT, advertised)
 
 
 def deliver(job, preferences):
@@ -107,14 +136,17 @@ def deliver(job, preferences):
                 return
             work = mail_media.resolve(task)
             mail_store.update(key, caption=f'{work.author} · {work.title}')
+        # A legacy multipart retry must finish with the exact same boundaries, even
+        # when the first envelope needed explicit confirmation from the recipient.
+        single_weibo = bool(work and work.platform == mail_media.PLATFORMS['weibo']
+                            and not job['done'] and job['total'] <= 1)
         client = open_smtp(preferences)
-        advertised = client.esmtp_features.get('size', '').strip()
-        limit = min(mail_store.LIMIT, int(advertised)) if advertised.isdecimal() and int(advertised) else mail_store.LIMIT
+        limit = _wire_limit(client, single_weibo)
         if job['wire_limit']:
             if limit < job['wire_limit'] and job['done']:
                 raise ValueError('邮箱容量规则已改变，请先核对已收到的分件。')
             limit = min(limit, job['wire_limit'])
-        with closing(_messages(job, preferences, work, limit)) as messages:
+        with closing(_messages(job, preferences, work, limit, single_weibo)) as messages:
             for ordinal, total, message in messages:
                 if _closing.is_set():
                     mail_store.update(key, state='queued', due=time.time())
@@ -123,6 +155,20 @@ def deliver(job, preferences):
                 del message
                 if len(data) > limit:
                     raise ValueError('邮件编码后超出邮箱容量，尚未投递这一封。')
+                if single_weibo:
+                    # Encoding a large post can outlive the idle SMTP connection.
+                    try:
+                        ready = client.noop()[0] == 250
+                    except (OSError, smtplib.SMTPServerDisconnected):
+                        ready = False
+                    if not ready:
+                        client.close()
+                        client = open_smtp(preferences)
+                        new_limit = _wire_limit(client, True)
+                        if len(data) > new_limit:
+                            mail_store.update(key, wire_limit=new_limit)
+                            failure(job, '邮箱单封容量已改变，稍后将重新准备附件。', retryable=True)
+                            return
                 mail_store.update(key, state='sending', reason='')
                 handed_off = True
                 refused = client.sendmail(preferences['sender'], [preferences['recipient']], data)
@@ -131,14 +177,25 @@ def deliver(job, preferences):
                 del data
                 mail_store.update(key, state='sent' if ordinal == total else 'preparing', done=ordinal, attempts=0, reason='')
                 handed_off = False
+    except mail_weibo.PreparationStopped:
+        mail_store.update(key, state='queued', due=time.time())
     except smtplib.SMTPAuthenticationError:
         failure(job, 'QQ 邮箱未接受授权码，请检查发件地址和 SMTP 服务，保存新授权码后重试。')
     except smtplib.SMTPRecipientsRefused as error:
         transient = all(400 <= value[0] < 500 for value in error.recipients.values())
         failure(job, 'QQ 邮箱未接受收件地址，请检查地址与收件容量。', retryable=transient)
     except smtplib.SMTPResponseException as error:
-        failure(job, f'QQ 邮箱拒绝了本次投递（SMTP {error.smtp_code}）。请检查发件限制与邮箱容量。',
-                retryable=400 <= error.smtp_code < 500)
+        detail = error.smtp_error.lower() if isinstance(error.smtp_error, bytes) else b''
+        size_rejected = error.smtp_code in (550, 552, 554) and any(
+            phrase in detail for phrase in (b'5.3.4', b'message too large', b'message size exceeds'))
+        if handed_off and single_weibo and size_rejected:
+            # The server explicitly declined DATA (or its declared size). A smaller
+            # retry is safe here, unlike a disconnect before the final SMTP reply.
+            mail_store.update(key, wire_limit=min(mail_store.LIMIT, len(data) * 3 // 4))
+            failure(job, '邮件超过 QQ 邮箱的实际容量，重试时会按更小的容量准备同一条微博。', retryable=True)
+        else:
+            failure(job, f'QQ 邮箱拒绝了本次投递（SMTP {error.smtp_code}）。请检查发件限制与邮箱容量。',
+                    retryable=400 <= error.smtp_code < 500)
     except (ConnectionError, TimeoutError, smtplib.SMTPServerDisconnected, OSError, sqlite3.Error):
         failure(job, '投递时连接中断，请先检查收件箱是否已收到这一封。' if handed_off else
                 '暂时无法读取作品或连接 QQ 邮箱，稍后会重新尝试。', retryable=True, uncertain=handed_off)

@@ -87,7 +87,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer); fields.code = ''; do
             :placeholder="needsCode ? '在 QQ 邮箱的账号与安全设置中生成' : '已安全保存，留空可继续使用'"></label>
           <p class="hint">在发件邮箱开启 SMTP 后生成授权码。<a href="https://mail.qq.com/" target="_blank" rel="noopener noreferrer">打开 QQ 邮箱</a></p>
           <label class="check-line"><input v-model="fields.enabled" type="checkbox">下载或录播完成后自动发邮件</label>
-          <p class="hint">下载作品随邮件附上，大作品分封发送。录播正常下播或手动停止并入库后，只发送文字摘要。</p>
+          <p class="hint">一条微博发一封，优先附原图和 Live 原件。超出容量时先缩小视频，必要时再缩小图片。抖音大作品分封发送，录播入库后发送文字摘要。</p>
           <button class="btn btn-primary btn-sm" type="submit" :disabled="!!busy || !settings.supported || !changed">{{ busy === 'save' ? '正在保存…' : '保存邮箱设置' }}</button>
         </form>
         <div class="test-area">
