@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import config, media_library, script_registry, task_manager
+from app import config, script_registry, task_manager
 from app.main import app
 
 
@@ -26,9 +26,6 @@ class ApplicationPersistenceTests(unittest.TestCase):
             for key, value in {"DATA_DIR": data, "LIBRARY_ROOT": library, "LOG_DIR": data / "logs",
                     "CACHE_DIR": data / "cache", "DB_PATH": data / "app.db", "MANIFEST_DIR": manifests}.items():
                 stack.enter_context(patch.object(config, key, str(value)))
-            stack.enter_context(patch.object(media_library, "_LIB_CACHE_PATH", str(data / "cache" / "library.json")))
-            stack.enter_context(patch.object(media_library, "_COVER_CACHE_PATH", str(data / "cache" / "covers.json")))
-            media_library._lib_cache_mem = None
             script_registry.reload()
             base = f"http://127.0.0.1:{config.PORT}"
             with TestClient(app, base_url=base) as client:
@@ -61,4 +58,3 @@ class ApplicationPersistenceTests(unittest.TestCase):
                 self.assertTrue(client.delete(f"/api/tasks/{task_id}").json()["ok"])
                 self.assertEqual(media.read_bytes(), b"unchanged-media")
             script_registry.reload()
-            media_library._lib_cache_mem = None

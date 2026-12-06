@@ -71,6 +71,8 @@ def _start_scan(root_id, *, relative=None, force_followup=False):
                 state['dirty'] = False
                 if relative is None:
                     result = await asyncio.to_thread(catalog.scan_root, root_id, cancel=cancel, scan_id=current_id, wait=True)
+                    from . import live_store
+                    live_store.record_revision += 1
                 else:
                     result = await asyncio.to_thread(catalog.scan_entry, root_id, relative, cancel=cancel, scan_id=current_id)
                 if not state['dirty'] or cancel.is_set() or _stopping:

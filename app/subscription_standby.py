@@ -6,7 +6,7 @@ import sqlite3
 import time
 import uuid
 
-from . import config, db
+from . import config, db, scheduling
 from .archive import atomic_write_text
 from .redaction import redact_text
 
@@ -70,11 +70,8 @@ def prepare(slot=None):
         release_media(slot, config._store)
         retired = slot
         slot = None
-    # Most service ticks have no subscription changes. This reads just the
-    # subscription configuration/cursors, never post history or media files.
-    with db.connect(primary) as remote:
-        key = (_task_revision, prefs_version, tuple(tuple(map(tuple, remote.execute('SELECT * FROM ' + table)))
-                                     for table in ('subscriptions','subscription_schedules','subscription_scan_options')))
+    # Read the revisions before copying. Concurrent edits invalidate the next tick.
+    key = (_task_revision, prefs_version, scheduling.revision)
     if slot and _seed_key == (slot, key):
         return slot
     fresh = slot is None

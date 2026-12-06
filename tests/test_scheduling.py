@@ -79,6 +79,93 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
         with db.connect() as conn:
             conn.execute("UPDATE subscription_schedules SET next_due=? WHERE kind='interval'", (sch.stamp(due),))
 
+    def test_idle_standby_skips_sql_and_refreshes_after_config_or_scan_changes(self):
+        from app import subscription_standby as standby
+        base = Path(self.temp.name).resolve()
+        primary = (Path(config.DB_PATH), base / 'library')
+        with patch.multiple(config, STANDBY_BASE=base / 'offline', _primary_pair=primary,
+                            require_database=lambda p: None, standby_slot=lambda: None), \
+                patch.object(standby, '_seed_key', None):
+            slot = standby.prepare()
+            with patch.object(db, 'connect', side_effect=AssertionError('idle SQL')):
+                self.assertEqual(standby.prepare(slot), slot)
+            fixed = self.fixed()
+            standby.prepare(slot)
+            with db.connect(slot / 'app.db') as c:
+                self.assertEqual(c.execute('SELECT count(*) FROM subscription_schedules WHERE id=?',
+                                           (fixed['id'],)).fetchone()[0], 1)
+            with db.connect() as c:
+                c.execute("UPDATE subscriptions SET last_status='ok'")
+            standby.task_changed()
+            standby.prepare(slot)
+            with db.connect(slot / 'app.db') as c:
+                self.assertEqual(c.execute('SELECT last_status FROM subscriptions').fetchone()[0], 'ok')
+
+    def test_offline_conflict_rechecks_hashes_only_after_files_change(self):
+        from app import archive, standby_transfer as transfer
+        base = Path(self.temp.name).resolve()
+        slot, library = base / 'slot', base / 'library'
+        for root, data in ((slot / 'library', 'source'), (library, 'target')):
+            entry = archive.begin_entry(root, 'Example', '26-01-01', 'weibo', 'Post1')
+            folder = Path(entry.folder)
+            (folder / 'context.md').write_bytes(data.encode())
+            entry.complete(['context.md'])
+        rel = folder.relative_to(library).as_posix()
+        task = {'metadata_json': '{}', 'id': 'a' * 32}
+        args = slot, (config.DB_PATH, library), task, rel
+        with patch.object(transfer, '_hash', wraps=transfer._hash) as digest, \
+                patch.object(transfer, '_conflicts', {}):
+            with self.assertRaisesRegex(ValueError, '不同文件'):
+                transfer._media(*args)
+            self.assertGreater(digest.call_count, 0)
+            digest.reset_mock()
+            with self.assertRaisesRegex(ValueError, '等待文件变化'):
+                transfer._media(*args)
+            digest.assert_not_called()
+            replacement = folder / 'fixed'
+            replacement.write_bytes(b'source')
+            replacement.replace(folder / 'context.md')
+            self.assertEqual(transfer._media(*args)[0], rel)
+            self.assertGreater(digest.call_count, 0)
+
+    def test_empty_recovery_does_not_read_task_history(self):
+        def history():
+            raise AssertionError('unexpected history read')
+            yield
+        watcher.reconcile_tasks(history())
+
+    async def test_idle_clock_reuses_deadline_then_notices_edits_and_sleep(self):
+        self.set_interval_due(NOW + dt.timedelta(hours=1))
+        ticks = 0
+        async def tick(seconds):
+            nonlocal ticks
+            self.assertEqual(seconds, 10)
+            ticks += 1
+            if ticks == 3:
+                self.fixed(times=['08:01'])
+            if ticks == 5:
+                raise asyncio.CancelledError()
+        times = [NOW] * 4 + [NOW + dt.timedelta(minutes=5)]
+        real_stamp = sch.stamp
+        with patch.object(sch, 'stamp', side_effect=lambda value=None: real_stamp(value or times.pop(0))), \
+                patch.object(sch, 'next_deadline', wraps=sch.next_deadline) as reads, \
+                patch.object(watcher, 'scheduler_tick', new=AsyncMock()) as run, \
+                patch.object(asyncio, 'sleep', side_effect=tick):
+            with self.assertRaises(asyncio.CancelledError):
+                await watcher._scheduler_loop()
+        self.assertEqual(reads.call_count, 2)
+        run.assert_awaited_once()
+
+    def test_retry_deadline_and_subscription_enable_are_respected(self):
+        self.set_interval_due(NOW)
+        run = sch.claim_group(self.sub['id'], NOW)
+        sch.finish_group(run['id'], {'error':'offline'}, now=NOW)
+        self.assertEqual(sch.next_deadline(), sch.stamp(NOW + dt.timedelta(seconds=30)))
+        before = sch.revision
+        watcher.update_sub(self.sub['id'], enabled=False)
+        self.assertIsNot(sch.revision, before)
+        self.assertIsNone(sch.next_deadline())
+
     async def test_manual_scan_does_not_move_interval_or_fixed_cursor(self):
         self.fixed()
         before = {row['id']: row['next_due'] for row in sch.list_schedules(self.sub['id'])}

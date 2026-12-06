@@ -29,19 +29,27 @@ class ThumbnailTests(unittest.TestCase):
             opened.assert_not_called()
             allocate.assert_not_called()
 
-    def test_video_fallback_checks_size_and_space_before_copy(self):
-        capture = MagicMock()
-        capture.isOpened.return_value = False
-        with patch.object(cv2, 'VideoCapture', return_value=capture), \
-                patch.object(thumbs.os, 'stat', return_value=MagicMock(st_size=thumbs.MAX_VIDEO_FALLBACK_BYTES + 1)) as stat, \
-                patch.object(thumbs.shutil, 'copyfile') as copy, patch.object(thumbs.tempfile, 'mkstemp') as temporary, \
-                patch.object(thumbs.tempfile, 'gettempdir', return_value='fixture'), \
-                patch.object(thumbs.shutil, 'disk_usage', return_value=MagicMock(free=10)):
-            self.assertIsNone(thumbs._video_first_frame('large-video.mp4'))
-            stat.return_value.st_size = 100
-            self.assertIsNone(thumbs._video_first_frame('no-space.mp4'))
-            copy.assert_not_called()
-            temporary.assert_not_called()
+    def test_video_fallback_uses_one_piped_frame_and_retries_only_after_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / '视频.mp4'
+            video.write_bytes(b'invalid')
+            capture = MagicMock()
+            capture.isOpened.return_value = False
+            image = cv2.imencode('.png', np.zeros((32, 48, 3), dtype=np.uint8))[1].tobytes()
+            with patch.object(thumbs, 'THUMB_DIR', str(Path(folder)/'cache')), \
+                    patch.object(cv2, 'VideoCapture', return_value=capture), \
+                    patch('shutil.copyfile', side_effect=AssertionError('never stage a video')), \
+                    patch('app.live_recorder.ffmpeg_exe', return_value='ffmpeg'), \
+                    patch.object(thumbs.subprocess, 'run', side_effect=[OSError(), MagicMock(stdout=image)]) as run:
+                self.assertIsNone(thumbs.get_thumb(str(video)))
+                self.assertIsNone(thumbs.get_thumb(str(video)))
+                self.assertEqual(run.call_count, 1)
+                video.write_bytes(b'fixed video')
+                self.assertIsNotNone(thumbs.get_thumb(str(video)))
+                args = run.call_args.args[0]
+                self.assertEqual(args[args.index('-frames:v') + 1], '1')
+                self.assertEqual(args[-1], 'pipe:1')
+                self.assertLess(run.call_args.kwargs['timeout'], 30)
 
     def test_warm_hit_refreshes_before_cache_trim_can_remove_response(self):
         with tempfile.TemporaryDirectory() as temporary:

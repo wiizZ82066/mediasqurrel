@@ -6,6 +6,7 @@ from . import db, live_scheduling
 
 # The scheduler may reuse its deadline snapshot until a committed edit changes it.
 schedule_revision = 0
+record_revision = 0
 
 SCHEMA = """
 CREATE TABLE live_monitors (
@@ -135,12 +136,15 @@ def create_record(sub, room, info, *, monitor=None):
 
 
 def update_record(identity, **changes):
+    global record_revision
     allowed = {'status', 'finished_at', 'output_rel', 'entry_id', 'bytes', 'duration_seconds', 'reason', 'error', 'chat_status', 'chat_messages'}
     if not changes or not changes.keys() <= allowed:
         raise ValueError('Invalid recording update')
     with db.connect() as connection:
         connection.execute('UPDATE live_recordings SET ' + ','.join(f'{key}=?' for key in changes) + ' WHERE id=?',
                            (*changes.values(), identity))
+    if changes.get('status') in ('completed', 'stopped', 'interrupted') or 'entry_id' in changes:
+        record_revision += 1
 
 
 def unfinished():

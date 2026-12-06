@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
 import uuid
@@ -73,6 +74,11 @@ def atomic_write_text(path: str | Path, text: str) -> None:
     with atomic_output(path) as temporary:
         with open(temporary, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(text)
+
+
+def is_link(info):
+    """Windows junctions and other reparse points can lead back into the same root."""
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def read_manifest(folder: str | Path) -> dict | None:
@@ -139,6 +145,43 @@ class ArchiveEntry:
         atomic_write_text(folder / MARKER_NAME, json.dumps(self.marker, ensure_ascii=False, indent=2) + "\n")
 
 
+def _candidate_dirs(root, platform, item_id, suffix):
+    """Only enumerate author folders changed since the last complete inventory."""
+    from . import config, db
+    indexed = set()
+    cutoff = None
+    if root == Path(config.LIBRARY_ROOT).resolve() and Path(config.DB_PATH).is_file():
+        with db.connect(existing=True) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='media_roots'").fetchone():
+                row = conn.execute("SELECT id,last_scan_at FROM media_roots WHERE path_key=?",
+                                   (os.path.normcase(str(root)),)).fetchone()
+                if row and row["last_scan_at"]:
+                    # Start time is conservative: an author may change during a long scan.
+                    scan = conn.execute("""SELECT started_at FROM media_scans WHERE root_id=?
+                        AND status='success' AND started_at<=? AND finished_at>=? ORDER BY started_at DESC LIMIT 1""",
+                        (row["id"], row["last_scan_at"], row["last_scan_at"])).fetchone()
+                    if scan:
+                        cutoff = dt.datetime.fromisoformat(scan[0]).timestamp() - 2
+                    indexed = {r[0] for r in conn.execute("""SELECT rel_dir FROM media_entries
+                        WHERE root_id=? AND platform=? AND item_id=? AND availability='present'""",
+                        (row["id"], platform, item_id)) if len(Path(r[0]).parts) == 2 and r[0].endswith(suffix)}
+    # Windows returns directory mtimes in the root listing. No child listings for
+    # unchanged authors. Unindexed roots, moves and interrupted downloads still work.
+    with os.scandir(root) as authors:
+        for author in authors:
+            if author.name.startswith('.') or not author.is_dir(follow_symlinks=False):
+                continue
+            info = author.stat(follow_symlinks=False)
+            if is_link(info) or config.is_library_data_path(Path(author.path)):
+                continue
+            if cutoff is not None and info.st_mtime < cutoff:
+                for rel in indexed:
+                    if Path(rel).parts[0] == author.name:
+                        yield root / rel
+            else:
+                yield from (p for p in Path(author.path).iterdir() if p.name.endswith(suffix))
+
+
 def begin_entry(root: str, author: str, date_prefix: str, platform: str,
                 item_id: str, source_url: str = "", *, required_files=None,
                 required_file_groups=None) -> ArchiveEntry:
@@ -160,22 +203,15 @@ def begin_entry(root: str, author: str, date_prefix: str, platform: str,
     root_path.mkdir(parents=True, exist_ok=True)
     suffix = f"_{platform}_{item_id}"
     matches = []
-    # Looking at names first avoids opening every archive's metadata. This also
-    # reuses a post whose nickname/date changed since its interrupted attempt.
-    for author_dir in root_path.iterdir():
-        if author_dir.is_symlink() or not author_dir.is_dir() or author_dir.name.startswith("."):
+    for entry_dir in _candidate_dirs(root_path, platform, item_id, suffix):
+        if not entry_dir.is_dir() or is_link(entry_dir.lstat()):
             continue
-        resolved = author_dir.resolve()
+        resolved = entry_dir.resolve()
         if not resolved.is_relative_to(root_path) or config.is_library_data_path(resolved):
             continue
-        for entry_dir in author_dir.iterdir():
-            if entry_dir.name.endswith(suffix) and not entry_dir.is_symlink() and entry_dir.is_dir():
-                resolved = entry_dir.resolve()
-                if not resolved.is_relative_to(root_path) or config.is_library_data_path(resolved):
-                    continue
-                marker = read_manifest(entry_dir)
-                if marker and marker.get("platform") == platform and marker.get("item_id") == item_id:
-                    matches.append((entry_dir, marker))
+        marker = read_manifest(entry_dir)
+        if marker and marker.get("platform") == platform and marker.get("item_id") == item_id:
+            matches.append((entry_dir, marker))
     if len(matches) > 1:
         raise ValueError("同一内容存在多个存档位置，请先检查冲突；未覆盖任何目录")
     if matches:

@@ -40,6 +40,25 @@ def chat_frame(identity=123):
 
 
 class ChatTests(unittest.TestCase):
+    def test_empty_chat_does_not_sync_unchanged_files_every_two_seconds(self):
+        import queue
+        with tempfile.TemporaryDirectory() as tmp, patch.object(threading.Thread, 'start'):
+            journal = live_chat.Journal(tmp, '123', db.utc_now())
+            clock = [100.]
+            def wait(timeout):
+                clock[0] += timeout
+                if clock[0] >= 110:
+                    journal.closing.set()
+                raise queue.Empty
+            with patch.object(journal.queue, 'get', side_effect=wait), \
+                    patch.object(time, 'monotonic', side_effect=lambda:clock[0]), \
+                    patch.object(live_chat.os, 'fsync') as sync, \
+                    patch.object(live_chat.archive, 'atomic_write_text') as save:
+                journal._write()
+            self.assertEqual(save.call_count, 2)  # opening and closing states
+            sync.assert_not_called()
+            self.assertTrue((Path(tmp) / 'chat.jsonl').exists())
+
     def test_http_retry_limits_follow_ffmpeg_capabilities(self):
         options = dict(ffmpeg='fixture-ffmpeg',url='https://example.invalid/live',ua='test',output='fixture.mp4')
         for help_text, expected in ((b' -reconnect_delay_max ', False),
@@ -134,6 +153,26 @@ class RoomTests(unittest.TestCase):
 
 
 class LiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_reconciliation_only_repeats_on_record_change_or_failed_sync(self):
+        ticks = 0
+        async def wait(seconds):
+            nonlocal ticks
+            ticks += 1
+            if ticks == 3:
+                live_store.record_revision += 1
+            if ticks == 6:
+                live_service._stopping = True
+        with patch.object(live_service, 'recover', new=AsyncMock()), \
+                patch.object(live_store, 'monitors', return_value=[]) as monitors, \
+                patch.object(live_service.live_collections, 'reconcile', new=AsyncMock(side_effect=[OSError(), None, None])) as sync, \
+                patch.object(live_tasks, 'reconcile', new=AsyncMock()) as tasks, \
+                patch.object(live_service, 'time') as mock_time, patch.object(asyncio, 'sleep', side_effect=wait):
+            mock_time.monotonic.side_effect = lambda: ticks * 31
+            await live_service._loop()
+        self.assertEqual(sync.await_count, 3)
+        self.assertEqual(tasks.await_count, 2)
+        monitors.assert_called_once()
+
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)

@@ -49,7 +49,6 @@ class DownloadIndexingTests(unittest.IsolatedAsyncioTestCase):
             'ON_TASK_DONE': [], 'ON_TASK_FINISHED': [],
         }.items():
             self.stack.enter_context(patch.object(tm, name, value))
-        self.stack.enter_context(patch.object(main.media_library, 'invalidate'))
         self.broadcast = self.stack.enter_context(patch.object(tm, 'broadcast', new=AsyncMock()))
         self.releases = []
         self.real_scan = catalog.scan_root

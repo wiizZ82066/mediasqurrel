@@ -152,6 +152,23 @@ class Journal:
     def _write(self):
         seen = OrderedDict()
         last_sync = 0
+        dirty = set()
+        saved_stats = None
+
+        def sync_files():
+            for file in dirty:
+                file.flush()
+                os.fsync(file.fileno())
+            dirty.clear()
+
+        def sync_changes():
+            nonlocal saved_stats
+            sync_files()
+            current = self.stats.copy()
+            if current != saved_stats:
+                archive.atomic_write_text(self.folder / 'chat.meta.json', json.dumps(current, ensure_ascii=False, indent=2))
+                saved_stats = current
+
         last_video_ms = None
         try:
             with (self.folder / 'chat.jsonl.part').open('x', encoding='utf-8', newline='\n') as stream, \
@@ -189,17 +206,11 @@ class Journal:
                                        recording_elapsed_ms=elapsed, video_time_ms=video_ms)
                             destination = stream if row['type'] == 'chat' else events
                             destination.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
+                            dirty.add(destination)
                     if time.monotonic() - last_sync >= 2:
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                        events.flush()
-                        os.fsync(events.fileno())
-                        archive.atomic_write_text(self.folder / 'chat.meta.json', json.dumps(self.stats, ensure_ascii=False, indent=2))
+                        sync_changes()
                         last_sync = time.monotonic()
-                stream.flush()
-                os.fsync(stream.fileno())
-                events.flush()
-                os.fsync(events.fileno())
+                sync_files()
                 self.stats['status'] = 'captured_with_gaps' if (self.stats['disconnects'] or self.stats['parse_errors']
                     or self.stats['dropped_frames'] or not self.stats['connections']) else 'captured'
             (self.folder / 'chat.jsonl.part').rename(self.folder / 'chat.jsonl')

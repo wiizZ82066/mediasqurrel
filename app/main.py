@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Requ
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
-from . import config, media_library, task_manager, watcher, library_service
+from . import config, task_manager, watcher, library_service
 from .library_api import router as library_router
 from .security import LocalOnlyMiddleware, media_path
 from .media_response import MediaFileResponse
@@ -95,7 +95,6 @@ async def _record_task_result(task):
 def _invalidate_library(task):
     if (task.get('metadata') or {}).get('diagnostic'):
         return
-    media_library.invalidate()
     scan = library_service.start_entry_scan(task)
     if not scan:
         return  # External and diagnostic outputs are not the default library.
@@ -144,7 +143,7 @@ async def lifespan(_app: FastAPI):
         await mail_delivery.start()
         task_manager.ON_TASK_DONE.append(mail_delivery.completed)
         await task_manager.initialize()
-        watcher.reconcile_tasks(task_manager.iter_subscription_tasks())
+        watcher.reconcile_tasks()
         await subscription_standby.start()
         watcher.start_scheduler(_dispatch_new_items)
         if not config.STANDBY_ACTIVE:

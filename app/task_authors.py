@@ -63,7 +63,7 @@ def enrich(tasks):
             title = (_name(row['live_title']) or _name(row['item_title']) or _name(row['text_preview']) or
                      _name(sub.get('title')) or _name((task.get('params') or {}).get('title')) or _name(content.get('title')))
             avatar_id = row['sub_id'] if row['avatar_source'] else row['live_sub_id'] if row['live_avatar_source'] else None
-            if (not name or not title or (not published and not live)) and not metadata.get('diagnostic'):
+            if not availability and (not name or not title or (not published and not live)) and not metadata.get('diagnostic'):
                 # Legacy tasks may have no task_media link. Match an exact
                 # indexed directory inside a registered root, not its basename.
                 output = task.get('output_dir')

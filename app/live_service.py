@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 
-from . import catalog, config, db, library_service, live_douyin, live_recorder, live_store, live_scheduling, live_tasks, task_manager, watcher, live_merge, live_collections, mail_delivery
+from . import catalog, config, db, library_service, live_douyin, live_recorder, live_store, live_scheduling, live_tasks, task_manager, watcher, live_collections, mail_delivery
 from .live_worker import ERRORS
 from . import live_playback
 
@@ -57,7 +57,7 @@ def active_recordings():
 
 
 def busy():
-    return bool(_active or _checks or _publishing or _recovering or live_merge.busy())
+    return bool(_active or _checks or _publishing or _recovering)
 
 
 def _failure(sub_id, message, *, limited=False, recording=False, attempted_at=None):
@@ -321,7 +321,8 @@ async def _loop():
                 break
     finally:
         _recovering = False
-    next_sync = 0
+    synced = None
+    retry_sync = 0
     read_failed = False
     monitors = []
     loaded_revision = None
@@ -334,14 +335,16 @@ async def _loop():
             print('[live] 直播检查未完成，稍后重新读取计划')
 
     while not _stopping:
-        if time.monotonic() >= next_sync and not config.MAINTENANCE_ACTIVE:
-            loaded_revision = None
+        revision = live_store.record_revision
+        if synced != revision and time.monotonic() >= retry_sync and not config.MAINTENANCE_ACTIVE:
             try:
                 await live_collections.reconcile()
                 await live_tasks.reconcile()
             except Exception:
                 print('[live] 录播任务摘要同步暂未完成，将在后台重试')
-            next_sync = time.monotonic() + 30
+                retry_sync = time.monotonic() + 30
+            else:
+                synced = revision
         if not config.MAINTENANCE_ACTIVE:
             revision = live_store.schedule_revision
             if loaded_revision != revision:
@@ -390,5 +393,4 @@ async def stop():
         _runner = None
         await asyncio.gather(*list(_checks.values()), return_exceptions=True)
         await asyncio.gather(*(owner['task'] for owner in list(_active.values())), return_exceptions=True)
-        await live_merge.stop()
         _manual_due.clear()

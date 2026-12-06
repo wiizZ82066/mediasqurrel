@@ -117,7 +117,7 @@ def _folders(root, cancel=None):
         parent = pending.pop()
         children = []
         for entry in sorted(parent.iterdir(), key=lambda p: p.name):
-            if entry.name.startswith('.') or entry.name.casefold() in excluded or not entry.is_dir() or entry.is_symlink():
+            if entry.name.startswith('.') or entry.name.casefold() in excluded or archive.is_link(entry.lstat()) or not entry.is_dir():
                 continue
             resolved = entry.resolve()
             if config.is_library_data_path(resolved):
@@ -144,12 +144,16 @@ def _inventory(folder, *, include_unfinished=False):
     for child in sorted(folder.iterdir(), key=lambda p: p.name):
         if (child.name.startswith(".") and child.name != '.originals') or (child.name.endswith(".part") and child.name not in sidecars):
             continue
+        if archive.is_link(child.lstat()):
+            raise ValueError('媒体条目包含链接或联接点')
         if child.name in ("photo", "live", ".originals") and child.is_dir():
             _safe(folder, child.name)
             paths = sorted(child.iterdir())
         else:
             paths = [child]
         for path in paths:
+            if path != child and archive.is_link(path.lstat()):
+                raise ValueError('媒体文件不能通过链接索引')
             if not path.is_file():
                 continue
             _safe(folder, path.relative_to(folder).as_posix())
@@ -325,15 +329,32 @@ def _candidates(assets):
     return candidates
 
 
+def _different_post(old, value):
+    if old["platform"] and value.get("platform") and old["platform"] != value["platform"]:
+        return True
+    if old["item_id"] and value.get("item_id"):
+        return old["item_id"] != str(value["item_id"])
+    marker_id = value.get("entry_id")
+    return bool(marker_id and old["archive_status"] != "legacy" and marker_id != old["id"])
+
+
 def _upsert(connection, root_id, generation, author, folder, inventory, *, base=None):
     relative = folder.relative_to(base).as_posix() if base else f"{author}/{folder.name}"
     signature = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
     old = connection.execute("SELECT * FROM media_entries WHERE root_id=? AND rel_dir=?", (root_id, relative)).fetchone()
     if old and old["signature"] == signature:
-        connection.execute("UPDATE media_entries SET scan_generation=?,availability='present' WHERE id=?",
-                           (generation, old["id"]))
-        return False
+        marker = archive.read_manifest(folder) if any(f['path'] == 'entry.json' for f in inventory) else None
+        if not marker or not _different_post(old, marker):
+            if old["availability"] != "present":
+                connection.execute("UPDATE media_entries SET availability='present' WHERE id=?", (old["id"],))
+            return False
     value = _metadata(folder, inventory)
+    if old and _different_post(old, {**value, "entry_id": value["marker"].get("entry_id")}):
+        # Retire the path, never the identity. Historical task and mail links stay on
+        # the unavailable row. The original UUID can still be rediscovered after a move.
+        connection.execute("UPDATE media_entries SET rel_dir=?,availability='replaced' WHERE id=?",
+                           ('.replaced/' + old["id"], old["id"]))
+        old = None
     # The archive UUID identifies a moved entry only when its former location
     # is gone. An actual second copy keeps its own row and an explicit conflict.
     root_path = Path(connection.execute("SELECT path FROM media_roots WHERE id=?", (root_id,)).fetchone()[0]).resolve()
@@ -341,7 +362,7 @@ def _upsert(connection, root_id, generation, author, folder, inventory, *, base=
         marker_id = value["marker"].get("entry_id")
         if marker_id:
             candidate = connection.execute("SELECT * FROM media_entries WHERE id=? AND root_id=?", (marker_id, root_id)).fetchone()
-            if candidate and not _safe(root_path, candidate["rel_dir"]).exists():
+            if candidate and not _different_post(candidate, value) and not _safe(root_path, candidate["rel_dir"]).exists():
                 old = candidate
         else:
             candidates = connection.execute("SELECT * FROM media_entries WHERE root_id=? AND signature=?", (root_id, signature)).fetchall()
@@ -443,6 +464,8 @@ def scan_root(root_id, *, cancel=None, progress=None, database=None, batch_size=
             generation = connection.execute("SELECT generation FROM media_roots WHERE id=?", (root_id,)).fetchone()[0]
             connection.execute("INSERT INTO media_scans(id,root_id,status,started_at) VALUES(?,?,'running',?)",
                                (scan_id, root_id, db.utc_now()))
+            unseen = {r[0] for r in connection.execute(
+                "SELECT rel_dir FROM media_entries WHERE root_id=? AND availability IN ('present','recycling')", (root_id,))}
         status, error, batch = "success", None, []
         try:
             if not folder.is_dir():
@@ -454,6 +477,7 @@ def scan_root(root_id, *, cancel=None, progress=None, database=None, batch_size=
                 inventory = _inventory(entry)
                 if not inventory:
                     continue
+                unseen.discard(entry.relative_to(folder).as_posix())
                 batch.append((author, entry, inventory))
                 if len(batch) >= max(1, min(1000, batch_size)):
                     with db.connect(database) as connection:
@@ -474,13 +498,14 @@ def scan_root(root_id, *, cancel=None, progress=None, database=None, batch_size=
         except Exception as exc:
             status, error = "failed", f"{type(exc).__name__}: 媒体索引未完整完成；未清除旧记录"
         with db.connect(database) as connection:
+            finished_at = db.utc_now()
             if status == "success":
-                connection.execute("""UPDATE media_entries SET availability=CASE WHEN availability='recycling'
-                    THEN 'recycled' ELSE 'missing' END WHERE root_id=? AND scan_generation<>? AND availability<>'recycled'""",
-                                   (root_id, generation))
-                connection.execute("UPDATE media_roots SET last_scan_at=? WHERE id=?", (db.utc_now(), root_id))
+                connection.executemany("""UPDATE media_entries SET availability=CASE WHEN availability='recycling'
+                    THEN 'recycled' ELSE 'missing' END WHERE root_id=? AND rel_dir=?
+                    AND availability IN ('present','recycling')""", ((root_id, path) for path in unseen))
+                connection.execute("UPDATE media_roots SET last_scan_at=? WHERE id=?", (finished_at, root_id))
             connection.execute("UPDATE media_scans SET status=?,processed=?,changed=?,total=?,error=?,finished_at=? WHERE id=?",
-                               (status, processed, changed, processed if status == "success" else None, error, db.utc_now(), scan_id))
+                               (status, processed, changed, processed if status == "success" else None, error, finished_at, scan_id))
         result = get_scan(scan_id, database=database)
         if progress:
             progress(result)
@@ -503,7 +528,7 @@ def entry_folder(root, relative):
     current = root
     for part in parts:
         current = current / part
-        if current.is_symlink():
+        if archive.is_link(current.lstat()):
             raise ValueError('媒体条目不能通过目录链接索引')
     if not folder.is_dir():
         raise FileNotFoundError('下载输出目录不可用；旧索引已保留')

@@ -459,15 +459,27 @@ def recover_scans():
                          (snapshot["last_error"], row["sub_id"], row["id"], row["sub_id"]))
 
 
-def reconcile_tasks(tasks, complete_checker=None):
+def reconcile_tasks(tasks=None, complete_checker=None):
     """Repair task links after a restart, including a crash during dispatch."""
     with db.connect() as conn:
         rows = conn.execute(
             "SELECT * FROM subscription_items WHERE status IN ('dispatching','queued','running')"
         ).fetchall()
+    if not rows:
+        return
     wanted_ids = {row["task_id"] for row in rows if row["task_id"]}
-    wanted_claims = {row["claim_token"] for row in rows if row["claim_token"]}
     by_id, by_claim = {}, {}
+    if tasks is None:
+        from . import task_manager
+        from .task_store import TaskStore
+        with db.connect() as conn:
+            by_id = {r["id"]: TaskStore._decode(r) for r in conn.execute(
+                "SELECT * FROM tasks WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(wanted_ids)),))}
+        # Only a crash between dispatch and linking can require a claim-token search.
+        tasks = task_manager.iter_subscription_tasks() if any(
+            row["task_id"] not in by_id and row["claim_token"] for row in rows) else ()
+    wanted_claims = {r["claim_token"] for r in rows if r["claim_token"] and r["task_id"] not in by_id}
     for task in tasks:
         if task["id"] in wanted_ids:
             by_id[task["id"]] = task
@@ -480,6 +492,8 @@ def reconcile_tasks(tasks, complete_checker=None):
         source = metadata.get("subscription") or {}
         if source.get("claim_token") in wanted_claims:
             by_claim[source["claim_token"]] = task
+        if len(by_id) == len(wanted_ids) and len(by_claim) == len(wanted_claims):
+            break
     for row in rows:
         task = by_id.get(row["task_id"]) or by_claim.get(row["claim_token"])
         if task:

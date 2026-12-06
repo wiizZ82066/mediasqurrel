@@ -20,6 +20,7 @@ _worker = None
 _enabled = False
 _closing = threading.Event()
 _pending_recordings = set()
+_recover = asyncio.Event()
 _working = False
 
 
@@ -221,7 +222,11 @@ def notify():
 
 async def completed(task):
     if _worker is not None and mail_media.eligible(task):
-        await asyncio.to_thread(mail_store.capture, task)
+        try:
+            await asyncio.to_thread(mail_store.capture, task)
+        except (OSError, sqlite3.Error):
+            # The successful download is durable. Recover by task ID, never retry SMTP here.
+            _recover.set()
         notify()
 
 
@@ -233,7 +238,7 @@ def recording_saved(identity):
 
 async def loop():
     global _working
-    recover = True
+    _recover.set()
     while not _closing.is_set():
         if config.MAINTENANCE_ACTIVE:
             await asyncio.sleep(.5)
@@ -241,13 +246,13 @@ async def loop():
         _working = True
         _wake.clear()
         try:
-            if recover and _enabled:
+            if _recover.is_set() and _enabled:
+                _recover.clear()
                 await asyncio.to_thread(mail_store.recover)
-                recover = False
             while _pending_recordings:
                 await asyncio.to_thread(mail_store.capture_recordings, _pending_recordings.pop())
         except (OSError, sqlite3.Error):
-            recover = True  # Recover the durable archive event even if the removable drive was offline.
+            _recover.set()  # Recover the durable archive event even if the removable drive was offline.
         try:
             job, value = await asyncio.to_thread(mail_store.claim)
             if job:
@@ -258,7 +263,7 @@ async def loop():
             timeout = 60
         finally:
             _working = False
-        if recover and _enabled:
+        if _recover.is_set() and _enabled:
             timeout = 60 if timeout is None else min(timeout, 60)
         if not _closing.is_set():
             try:

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image
 
 import douyin_downloader as downloader
-from app import archive, catalog, db, media_library
+from app import archive, catalog, db
 from app.douyin_content import (album_images, clean_play_url, content_id, image_source_urls,
                                is_album, video_source_urls)
 from app.platform_errors import PlatformAccessError
@@ -146,8 +146,8 @@ class DouyinAlbumTests(unittest.TestCase):
         self.assertEqual([item['rel'] for item in detail['gallery']], order)
         self.assertEqual(detail['live_map'], {'live/live0001.webp':order[0], 'live/live0003.webp':order[2]})
         self.assertEqual((detail['photo_count'], detail['live_count']), (1, 2))
-        with patch.object(media_library, '_pick_best_cover', return_value=('live/live0001.webp', None, 'live')):
-            legacy = media_library._scan_entry(str(folder))
+        catalog.scan_root(root['id'], database=database)
+        legacy = catalog.get_entry(card['id'], database=database)
         self.assertEqual([item['rel'] for item in legacy['gallery']], order)
         with patch.object(downloader, '_transfer', side_effect=AssertionError('complete pair fetched again')):
             downloader.save_content(normalized, str(self.root))

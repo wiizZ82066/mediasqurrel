@@ -36,29 +36,23 @@ def main():
         os.environ["MS_DATA_DIR"] = temporary
         os.environ["MS_LIBRARY_DIR"] = str(source)
         os.environ["MS_APP_DATA_DIR"] = os.path.join(temporary, "data")
-        from app import config, media_library as library
-        # Deliberately do not call ensure_runtime_dirs: the source is read-only.
-        result = {"method": "fresh application cache; OS disk cache not flushed",
+        os.environ["MS_PATHS_FILE"] = str(Path(temporary) / "paths.json")
+        from app import catalog, config, db, library_service, media_library as library
+        db.migrate()
+        root = catalog.register_root(source)["id"]
+        result = {"method": "isolated SQLite catalog; OS disk cache not flushed",
                   "source_modified": False, "metadata_only": args.metadata_only}
-        original = library._pick_best_cover
-        library._pick_best_cover = lambda _base, candidates: (candidates[0][0], None, candidates[0][1])
-        entries, result["metadata_scan"] = timed(library._scan_root_nocache, 5)
-        library._pick_best_cover = original
-        flat = [entry for author in entries for entry in author["entries"]]
-        files = sum(len(entry["photos"]) + len(entry["lives"]) + len(entry["videos"]) for entry in flat)
-        result["inventory"] = {"authors": len(entries), "legacy_entry_folders": len(flat),
-                               "viewable_items": files, "media_bytes": sum(entry["size"] for entry in flat)}
-        physical_count, physical_bytes = 0, 0
-        for entry in flat:
-            for folder, directories, names in os.walk(source / entry["rel_dir"], followlinks=False):
-                directories[:] = [name for name in directories if not os.path.islink(os.path.join(folder, name))]
-                for name in names:
-                    path = Path(folder) / name
-                    if not path.is_symlink() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".m4v", ".webm"}:
-                        physical_count += 1
-                        physical_bytes += path.stat().st_size
-        result["inventory"].update(media_files=physical_count, media_file_bytes=physical_bytes)
-        _value, result["full_json_serialization"] = timed(lambda: json.dumps(entries, ensure_ascii=False), 20)
+        scan, result["metadata_scan"] = timed(lambda: catalog.scan_root(root))
+        if scan["status"] != "success":
+            raise RuntimeError("Indexing failed")
+        with db.connect() as conn:
+            result["inventory"] = dict(conn.execute("""SELECT COUNT(DISTINCT author) authors,
+                COUNT(*) entry_folders, SUM(photo_count+live_count+video_count) viewable_items,
+                SUM(size) media_bytes FROM media_entries""").fetchone())
+            result["inventory"].update(conn.execute(
+                "SELECT COUNT(*) media_files, SUM(size) media_file_bytes FROM media_assets").fetchone())
+        page, result["first_page"] = timed(lambda: catalog.list_entries(root_id=root, page_size=60), 10)
+        _, result["unchanged_rescan"] = timed(lambda: catalog.scan_root(root))
         if not args.metadata_only:
             faces = {"calls": 0, "total_ms": 0.0}
             original_face = library._detect_face
@@ -72,11 +66,12 @@ def main():
                     faces["total_ms"] += (time.perf_counter() - started) * 1000
 
             library._detect_face = face
-            _value, result["fresh_cover_and_thumbnail_scan"] = timed(lambda: library.scan_root(refresh=True))
-            _value, result["memory_cache_read"] = timed(library.scan_root, 30)
-            library._lib_cache_mem = None
-            _value, result["json_cache_read"] = timed(library.scan_root)
-            _value, result["warm_cover_rescan"] = timed(lambda: library.scan_root(refresh=True))
+            def covers():
+                for entry in page["items"]:
+                    library_service._analyze(entry["id"], entry["signature"])
+
+            _, result["first_page_covers"] = timed(covers)
+            _, result["warm_first_page_covers"] = timed(covers)
             faces["total_ms"] = round(faces["total_ms"], 3)
             result["face_detection_combined"] = faces
             result["isolated_cache_bytes"] = sum(path.stat().st_size for path in Path(config.CACHE_DIR).rglob("*") if path.is_file())

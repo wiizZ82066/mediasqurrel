@@ -46,6 +46,50 @@ class CatalogTests(unittest.TestCase):
     def entries(self, **kwargs):
         return catalog.list_entries(root_id=self.root_id, database=self.database, **kwargs)
 
+    def test_no_writes_to_unchanged_entries_and_only_absent_are_marked_missing(self):
+        first = self.fixture()
+        self.fixture(name='26-10-10', item='Other')
+        self.scan()
+        with catalog.db.connect(self.database) as c:
+            c.executescript("""CREATE TABLE edits(action TEXT);
+                CREATE TRIGGER changes AFTER UPDATE ON media_entries
+                BEGIN INSERT INTO edits VALUES(NEW.availability); END;""")
+        self.assertEqual(self.scan()['changed'], 0)
+        shutil.rmtree(first)
+        self.scan()
+        with catalog.db.connect(self.database) as c:
+            self.assertEqual([row[0] for row in c.execute("SELECT * FROM edits")], ['missing'])
+
+    def test_windows_junctions_are_skipped_before_descent_and_rejected_for_single_entry(self):
+        import stat
+        from types import SimpleNamespace
+        self.fixture()
+        author = self.root / 'Example'
+        original = Path.lstat
+        def lstat(path):
+            if path == author:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return original(path)
+        with patch.object(Path, 'lstat', lstat):
+            self.assertEqual(list(catalog._folders(self.root)), [])
+            with self.assertRaises(ValueError):
+                catalog.entry_folder(self.root, 'Example/26-10-09')
+
+    def test_indexed_archive_skips_unchanged_authors_but_finds_renamed_partial(self):
+        from app import config
+        entry = archive.begin_entry(self.root, 'Example', '26-10-09', 'weibo', 'Ab123')
+        (Path(entry.folder) / 'context.md').write_text('fixture')
+        entry.complete(['context.md'])
+        os.utime(Path(entry.folder).parent, (100, 100))
+        self.scan()
+        with patch.multiple(config, DB_PATH=str(self.database), LIBRARY_ROOT=str(self.root)):
+            with patch.object(Path, 'iterdir', side_effect=AssertionError('unchanged author enumerated')):
+                existing = archive.begin_entry(self.root, 'Changed', '26-10-11', 'weibo', 'Ab123')
+                self.assertTrue(existing.existing_complete)
+                partial = archive.begin_entry(self.root, 'Another', '26-10-11', 'weibo', 'Other')
+            retried = archive.begin_entry(self.root, 'Renamed', '26-10-12', 'weibo', 'Other')
+            self.assertEqual(retried.folder, partial.folder)
+
     def test_cursor_batches_keep_order_without_duplicates_when_new_content_arrives(self):
         for number in range(7):
             self.fixture(name=f'26-10-{number + 1:02d}', item=f'item{number}')

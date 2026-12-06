@@ -55,12 +55,24 @@ def _copy(source, destination, digest):
             raise OSError('迁回文件校验失败')
 
 
+# One offline batch at a time. Cache only refusals, never a successful verification.
+_conflicts = {}
+
+
+def _version(folder, names):
+    result = []
+    for name in names:
+        info = _child(folder, name).stat()
+        result.append((name, info.st_size, info.st_mtime_ns, info.st_ino))
+    return (folder, result)
+
+
 def _media(slot, primary, task, source_rel):
     database, library = Path(primary[0]), Path(primary[1]).resolve()
     source = _child(slot / 'library', source_rel)
     if len(Path(source_rel).parts) != 2:
         raise ValueError('下载目录不是按作者保存的单个作品')
-    manifest, hashes = _files(source)
+    manifest, files = _files(source, hash_contents=False)
     platform, item_id = manifest.get('platform'), str(manifest.get('item_id') or '')
     subscription = json.loads(task['metadata_json']).get('subscription') or {}
     if (platform not in ('douyin', 'weibo') or not item_id.isalnum() or
@@ -76,8 +88,17 @@ def _media(slot, primary, task, source_rel):
     dest = _child(library, dest_rel)
     if database.parent.is_relative_to(library) and dest.is_relative_to(database.parent):
         raise ValueError('不能向应用数据库目录写入媒体')
+    key = (slot, task["id"])
+    version = None
+    if dest.exists():
+        _, other_files = _files(dest, hash_contents=False)
+        version = (_version(source, files), _version(dest, other_files))
+        if _conflicts.get(key) == version:
+            raise ValueError('目标已有不同文件，等待文件变化后重新校验；原件保留')
+    _conflicts.pop(key, None)
+    hashes = {rel: _hash(_child(source, rel)) for rel in files}
     installed = False
-    if not dest.exists():
+    if version is None:
         config.require_database(database)
         dest.parent.mkdir(parents=True, exist_ok=True)
         # Confined to this private batch; interrupted transfers resume in place.
@@ -105,6 +126,8 @@ def _media(slot, primary, task, source_rel):
     if (other.get('platform') != platform or str(other.get('item_id')) != item_id or
             {k: v for k, v in checked.items() if k != 'entry.json'} !=
             {k: v for k, v in hashes.items() if k != 'entry.json'}):
+        if version is not None:
+            _conflicts[key] = version
         raise ValueError('目标已有不同文件，未覆盖；下载仍保存在本机')
     root = catalog.register_root(library, label='默认媒体库', database=database)
     result = catalog.scan_entry(root['id'], dest_rel, database=database)

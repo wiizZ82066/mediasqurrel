@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 import weibo_downloader as downloader
-from app import archive, media_library, weibo_images
+from app import archive, catalog, db, weibo_images
 from app.progress import DownloadProgress, PREFIX
 
 
@@ -138,8 +138,11 @@ class WeiboImageTests(unittest.TestCase):
         metadata = archive.read_manifest(folder)['photo_processing'][0]
         self.assertEqual(metadata['original_sha256'],hashlib.sha256(self.source).hexdigest())
         self.assertEqual(metadata['status'],'patched')
-        with patch.object(media_library,'_face_center_of',return_value=None):
-            entry = media_library._scan_entry(str(folder))
+        database = self.root / 'index.db'
+        db.migrate(database)
+        root = catalog.register_root(self.root, database=database)
+        catalog.scan_root(root['id'], database=database)
+        entry = catalog.find_entry(root['id'], folder.relative_to(self.root).as_posix(), database=database)
         self.assertEqual(entry['photos'],['photo/img01.webp'])
         self.assertEqual(len(entry['gallery']),1)
         self.assertGreaterEqual(entry['size'],len(self.source)+(folder/'photo/img01.webp').stat().st_size)

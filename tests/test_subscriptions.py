@@ -300,6 +300,14 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state("new")["task_id"], "task-two")
         self.assertEqual(self.state("new")["status"], "queued")
 
+    async def test_restart_reads_only_linked_ids_when_no_dispatch_is_unbound(self):
+        await self.discover()
+        self.enqueue()
+        self.save_download_task("task-one", "original")
+        with patch('app.task_manager.iter_subscription_tasks', side_effect=AssertionError('history read')):
+            watcher.reconcile_tasks(complete_checker=lambda task: True)
+        self.assertEqual(self.state("new")["status"], "downloaded")
+
     async def test_recovery_repairs_create_before_bind_crash_from_task_metadata(self):
         await self.discover()
         token = watcher.claim_item("weibo", "sample", "new")

@@ -132,6 +132,8 @@ def update_sub(sub_id: int, **fields) -> bool:
         row = conn.execute('SELECT * FROM subscriptions WHERE id=?', (sub_id,)).fetchone()
     if changed and row and 'interval_minutes' in fields:
         scheduling.ensure_interval(dict(row))
+    elif changed:
+        scheduling.changed()
     return changed
 
 
@@ -140,7 +142,11 @@ def remove_sub(sub_id: int) -> bool:
         cur = conn.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
         if sub_id not in _SCANNING:
             SCAN_STATES.pop(sub_id, None)
-        return cur.rowcount > 0
+    if cur.rowcount:
+        from . import live_store
+        live_store.schedule_revision += 1
+        scheduling.changed()
+    return cur.rowcount > 0
 
 
 def has_seen(platform: str, blogger_id: str, item_id: str) -> bool:
@@ -310,7 +316,7 @@ link_retry = subscription_store.link_retry
 list_scans = subscription_store.list_scans
 
 
-def reconcile_tasks(tasks, complete_checker=None):
+def reconcile_tasks(tasks=None, complete_checker=None):
     subscription_store.reconcile_tasks(tasks, complete_checker or task_complete)
     SCAN_STATES.update(subscription_store.latest_snapshots())
     for sub_id in list(SCAN_STATES):
@@ -357,7 +363,8 @@ async def _scan_progress(sub_id, status, label, percent=None, *, finish=None, **
             # A terminal event prompts clients to reload history immediately.
             # Commit the complete record before publishing that event.
             subscription_store.finish_scan(state["scan_id"], status, state, **finish)
-        else:
+        elif status == 'running' and not fields.get('completed'):
+            # In-memory progress is replayed on reconnect. Persist phase boundaries and the final result.
             subscription_store.save_scan_snapshot(state["scan_id"], state)
     await broadcast({"type": "sub_scan", "sub_id": sub_id, "scan": state})
 
@@ -389,8 +396,11 @@ async def _scan_guarded(sub, trigger, *, join_running=False):
         async with _scan_semaphore:
             if getattr(config, 'MAINTENANCE_ACTIVE', False):
                 raise ValueError('正在进行数据维护，完成后可继续扫描')
-            context = {**sub, 'scan_options': scheduling.scan_options(sub_id), '_cancel_event': cancel}
-            result = await _perform_scan(context, trigger)
+            # One open, transaction-free connection keeps SQLite from recycling WAL/SHM
+            # between the independent commits of this scan. Never pin the drive while idle.
+            with db.connect(existing=True) as session:
+                options = scheduling.scan_options(sub_id, connection=session)
+                result = await _perform_scan({**sub, 'scan_options': options, '_cancel_event': cancel}, trigger)
             if not future.done():
                 future.set_result(result)
             return result
@@ -539,6 +549,8 @@ async def _perform_scan(sub: dict, trigger: str = 'manual') -> dict:
         await _scan_progress(sub["id"], "failed", "扫描失败，请稍后重试", finish={"error": error})
         raise
     finally:
+        from . import subscription_standby
+        subscription_standby.task_changed()
         _SCANNING.discard(sub["id"])
     return result
 
@@ -640,9 +652,19 @@ async def scheduler_tick(on_new_items=None, *, now=None):
 
 async def _scheduler_loop(on_new_items=None):
     offline = False
+    loaded = deadline = None
     while True:
         try:
-            await scheduler_tick(on_new_items)
+            if not config.MAINTENANCE_ACTIVE:
+                revision = scheduling.revision
+                if loaded is not revision:
+                    deadline = await asyncio.to_thread(scheduling.next_deadline)
+                    if revision is not scheduling.revision:
+                        continue
+                    loaded = revision
+                # Keep the existing 10s clock check, including wake from sleep, with no idle SQL.
+                if deadline and deadline <= scheduling.stamp():
+                    await scheduler_tick(on_new_items)
             offline = False
         except config.PreparedStoreUnavailable:
             if not offline:

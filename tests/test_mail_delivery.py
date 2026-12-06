@@ -66,6 +66,39 @@ class MailDeliveryTests(unittest.TestCase):
         TaskStore().save(task)
         return task
 
+    def test_replaced_folder_cannot_redirect_an_existing_manual_task_or_email(self):
+        from app import library_service, task_files
+        folder = Path(self.task['output_dir'])
+        task = {**self.task, 'content_key': None}
+        root = catalog.register_root(self.library)
+        catalog.scan_root(root['id'])
+        original = library_service.task_entry(task)
+        marker = archive.read_manifest(folder)
+        marker.update(item_id='Example43', entry_id='f0188068-051b-44ed-b913-834712469253')
+        (folder / 'entry.json').write_text(json.dumps(marker), encoding='utf-8')
+        catalog.scan_root(root['id'])
+        replacement = catalog.locate_entry(folder)
+        self.assertNotEqual(replacement['id'], original['id'])
+        self.assertEqual(replacement['item_id'], 'Example43')
+        self.assertIsNone(library_service.task_entry(task))
+        with self.assertRaises(ValueError):
+            media.resolve(task)
+        with self.assertRaises(HTTPException):
+            task_files.output_directory(task)
+
+    def test_capture_lock_failure_wakes_worker_and_recovers_once(self):
+        import sqlite3
+        async def run():
+            wake, recover = asyncio.Event(), asyncio.Event()
+            with patch.multiple(delivery, _wake=wake, _recover=recover, _worker=object(), _enabled=True):
+                with patch.object(store, 'capture', side_effect=sqlite3.OperationalError('busy')):
+                    await delivery.completed(self.task)
+                self.assertTrue(wake.is_set() and recover.is_set())
+                store.recover()
+                store.recover()
+                self.assertEqual(len(store.public()['recent']), 1)
+        asyncio.run(run())
+
     def deliver_next(self):
         job, pref = store.claim()
         self.assertIsNotNone(job)

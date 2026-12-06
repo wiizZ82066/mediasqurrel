@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import stat
 
-from . import catalog, config, db, recycle_bin
+from . import archive, catalog, config, db, recycle_bin
 
 
 def _members(connection, entry_id):
@@ -26,7 +26,7 @@ def _members(connection, entry_id):
 
 def _plain_node(path):
     info = path.lstat()
-    if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if (archive.is_link(info)
             or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
         raise ValueError('目录中含有文件链接、联接点或特殊文件，请在资源管理器中核对')
     return info

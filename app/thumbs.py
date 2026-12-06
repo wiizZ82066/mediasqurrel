@@ -1,14 +1,13 @@
 """Size-specific thumbnails in the configured rebuildable cache.
 
 - 图片: np.fromfile + cv2.imdecode（OpenCV Windows 中文路径兼容）
-- 视频: cv2.VideoCapture 抓第一帧；中文路径失败时退回复制临时文件
+- 视频: cv2.VideoCapture 抓第一帧；失败时通过 FFmpeg 管道读取单帧
 - 缓存键包括已解析原文件路径、纳秒修改时间、文件大小和目标尺寸。
 - 每个缓存文件原子写入；共享解码并发上限为 2。
 """
 import hashlib
 import os
-import shutil
-import tempfile
+import subprocess
 import threading
 import time
 import re
@@ -20,7 +19,6 @@ from . import config
 from .archive import atomic_output
 
 THUMB_DIR = os.path.join(config.CACHE_DIR, "thumbs")
-THUMB_WIDTH = 480
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
 _LOCKS = [threading.Lock() for _ in range(32)]
 _DECODE_SLOTS = threading.BoundedSemaphore(2)
@@ -29,7 +27,7 @@ _last_trim = 0.0
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_EDGE = 32000
-MAX_VIDEO_FALLBACK_BYTES = 512 * 1024 * 1024
+_VIDEO_FAILURES = [{} for _ in _LOCKS]
 
 
 def trim_cache(*, force=False, now=None):
@@ -134,27 +132,20 @@ def _video_first_frame(path: str):
             return frame
     finally:
         cap.release()
-    # Windows 下 OpenCV 打不开中文路径的兜底：复制到 ASCII 临时文件
-    tmp = None
+    # Decode a single bounded frame without staging a second copy of the video.
+    from . import live_recorder
+    from .image_processing import np
     try:
-        size = os.stat(path).st_size
-        if size > MAX_VIDEO_FALLBACK_BYTES or shutil.disk_usage(tempfile.gettempdir()).free < size + 64 * 1024 * 1024:
-            return None
-        fd, tmp = tempfile.mkstemp(suffix=".mp4")
-        os.close(fd)
-        shutil.copyfile(path, tmp)
-        cap = cv2.VideoCapture(tmp)
-        try:
-            frame = _read_frame(cap)
-            if frame is not None:
-                return frame
-        finally:
-            cap.release()
-    except Exception:
+        output = subprocess.run([live_recorder.ffmpeg_exe(), '-nostdin', '-v', 'error',
+            '-protocol_whitelist', 'file', '-threads', '1', '-i', str(path), '-map', '0:v:0',
+            '-frames:v', '1', '-vf', 'scale=1280:1280:force_original_aspect_ratio=decrease',
+            '-threads', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
+            creationflags=live_recorder.CREATE_HIDDEN)
+        if output.stdout:
+            return cv2.imdecode(np.frombuffer(output.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    finally:
-        if tmp and os.path.exists(tmp):
-            os.remove(tmp)
     return None
 
 
@@ -188,11 +179,19 @@ def get_thumb(abs_path: str, rel_path: str = "", width: int = 480) -> str | None
     except OSError:
         return None
     h, thumb_path = _cache_key(abs_path, stat, width)
-    with _LOCKS[int(h[:2], 16) % len(_LOCKS)]:
+    stripe = int(h[:2], 16) % len(_LOCKS)
+    with _LOCKS[stripe]:
         result = _cached_path(thumb_path)
         if not result:
+            failed = _VIDEO_FAILURES[stripe]
+            if failed.get(h, 0) > time.monotonic():
+                return None
             with _DECODE_SLOTS:
                 result = _generate(abs_path, thumb_path, width)
+            if not result and os.path.splitext(abs_path)[1].lower() in VIDEO_EXT:
+                if len(failed) >= 8:
+                    failed.pop(next(iter(failed)))
+                failed[h] = time.monotonic() + 300
     trim_cache()
     return result
 

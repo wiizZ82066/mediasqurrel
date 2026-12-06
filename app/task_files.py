@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from . import config
+from . import config, db
 from .security import media_path
 
 
@@ -55,6 +55,11 @@ def output_directory(task):
     relative = task.get('output_rel')
     if not output and not relative:
         raise HTTPException(404, '此任务尚未记录可定位的下载产物；排队或尚未生成文件时不可定位')
+    if task.get('id') and Path(config.DB_PATH).is_file():
+        with db.connect(existing=True) as conn:
+            if conn.execute("""SELECT 1 FROM task_media m JOIN media_entries e ON e.id=m.entry_id
+                    WHERE m.task_id=? AND e.availability='replaced'""", (task['id'],)).fetchone():
+                raise HTTPException(404, '原作品已被替换，无法定位')
     requested = (task.get('params') or {}).get('out')
     if requested and (not isinstance(requested, str) or not os.path.isabs(requested)):
         raise HTTPException(403, '任务输出根目录无效，不能定位此路径')

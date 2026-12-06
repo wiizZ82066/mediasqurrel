@@ -6,6 +6,7 @@ DST time is shifted forward by the transition gap. Monthly anchors clamp to the
 last day of shorter months without drifting the original anchor.
 """
 import calendar
+from contextlib import nullcontext
 import datetime as dt
 import json
 import uuid
@@ -207,6 +208,23 @@ def list_schedules(sub_id):
         return [_decode(row) for row in conn.execute('SELECT * FROM subscription_schedules WHERE sub_id=? ORDER BY kind,id', (sub_id,))]
 
 
+# The scheduler and standby seed only need a new snapshot after a committed edit.
+revision = object()
+
+
+def changed():
+    global revision
+    revision = object()
+
+
+def next_deadline():
+    with db.connect() as conn:
+        times = conn.execute("""SELECT MIN(s.next_due), MIN(s.retry_due)
+            FROM subscription_schedules s JOIN subscriptions b ON b.id=s.sub_id
+            WHERE b.enabled=1 AND s.enabled=1""").fetchone()
+    return min(filter(None, times), default=None)
+
+
 def save_schedule(sub_id, source, schedule_id=None, *, now=None):
     now = utc(now)
     plan = normalize_plan(source, now=now)
@@ -230,6 +248,7 @@ def save_schedule(sub_id, source, schedule_id=None, *, now=None):
                      (schedule_id, sub_id, plan['kind'], json.dumps(plan), int(plan['enabled']), stamp(due) if due else None))
         if plan['kind'] == 'interval':
             conn.execute('UPDATE subscriptions SET interval_minutes=? WHERE id=?', (plan['minutes'], sub_id))
+    changed()
     return next(item for item in list_schedules(sub_id) if item['id'] == schedule_id)
 
 
@@ -238,7 +257,10 @@ def delete_schedule(schedule_id):
         row = conn.execute('SELECT kind FROM subscription_schedules WHERE id=?', (schedule_id,)).fetchone()
         if row and row['kind'] == 'interval':
             raise ValueError('间隔计划请使用启用开关，不可删除')
-        return bool(conn.execute('DELETE FROM subscription_schedules WHERE id=?', (schedule_id,)).rowcount)
+        deleted = bool(conn.execute('DELETE FROM subscription_schedules WHERE id=?', (schedule_id,)).rowcount)
+    if deleted:
+        changed()
+    return deleted
 
 
 def ensure_interval(sub, *, now=None):
@@ -260,6 +282,7 @@ def ensure_interval(sub, *, now=None):
             plan['enabled'] = bool(row['enabled'])
             conn.execute('UPDATE subscription_schedules SET plan_json=?,next_due=?,revision=revision+1 WHERE id=?',
                          (json.dumps(plan), stamp(now + dt.timedelta(minutes=minutes)), row['id']))
+    changed()
 
 
 def due_groups(now=None, *, limit=100):
@@ -308,6 +331,7 @@ def claim_group(sub_id, now=None):
         trigger = 'scheduled' if any(item['normal'] for item in contexts) else 'retry'
         conn.execute('INSERT INTO schedule_runs(id,sub_id,schedule_ids_json,due_at,trigger,status,started_at) '
                      "VALUES (?,?,?,?,?,'running',?)", (run_id, sub_id, json.dumps(contexts), min(item['due'] for item in contexts), trigger, current))
+    changed()
     return {'id': run_id, 'sub_id': sub_id, 'trigger': trigger, 'schedules': contexts}
 
 
@@ -337,6 +361,7 @@ def finish_group(run_id, result, *, interrupted=False, now=None):
                      if quick_retry and attempt <= 3 else None)
             conn.execute('UPDATE subscription_schedules SET last_status=?,last_error=?,retry_count=?,retry_due=? WHERE id=? AND revision=?',
                          (status, error, attempt, stamp(retry) if retry else None, context['id'], context['revision']))
+    changed()
 
 
 def recover_runs(now=None):
@@ -368,8 +393,8 @@ def list_runs(sub_id, *, limit=50, offset=0):
 DEFAULT_LIMITS = {'max_pages': 5, 'max_items': 200, 'timeout_seconds': 60, 'overlap_hours': 48}
 
 
-def scan_options(sub_id):
-    with db.connect() as conn:
+def scan_options(sub_id, *, connection=None):
+    with (nullcontext(connection) if connection is not None else db.connect()) as conn:
         row = conn.execute('SELECT limits_json FROM subscription_scan_options WHERE sub_id=?', (sub_id,)).fetchone()
         coverage = conn.execute('SELECT * FROM subscription_coverage WHERE sub_id=?', (sub_id,)).fetchone()
         baseline = conn.execute('SELECT t.baseline_completed_at FROM subscription_state t JOIN subscriptions s '
@@ -396,6 +421,7 @@ def save_scan_options(sub_id, source):
     with db.connect() as conn:
         conn.execute('INSERT INTO subscription_scan_options VALUES (?,?) ON CONFLICT(sub_id) DO UPDATE SET limits_json=excluded.limits_json',
                      (sub_id, json.dumps(limits)))
+    changed()
     return limits
 
 
