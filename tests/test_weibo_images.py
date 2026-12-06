@@ -43,7 +43,7 @@ class WeiboImageTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='ms-weibo-images-')
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.output = io.StringIO()
         self.stream = contextlib.redirect_stdout(self.output)
         self.stream.__enter__()
