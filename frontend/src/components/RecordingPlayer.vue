@@ -4,7 +4,8 @@ import { api } from '../api.js'
 import { store } from '../store.js'
 import { createGrowingPlayback, createRecordingPlayback } from '../recording-playback.js'
 import { itemLocation, mediaUrl, segmentTime } from '../viewer-presentation.js'
-import { applyDefaultVolume } from '../playback.js'
+import { applyDefaultVolume, resumeGalleryIndex, trackVideoPosition } from '../playback.js'
+import { liveDuration } from '../live-status.js'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps({ target: { type:Object, required:true } })
@@ -16,13 +17,22 @@ const messages = {
 }
 const parts = computed(() => entry.value?.collection?.parts || [])
 const controller = new AbortController()
-let player, serial = 0, opener, volume = null
+const resumedAt = ref(0)
+let player, bookmark, serial = 0, opener, volume = null
 function release() {
   ++serial
-  player?.dispose()
+  bookmark?.dispose()
+  bookmark = null
+  resumedAt.value = 0
+  if (player) player.dispose()
+  else if (video.value?.hasAttribute('src')) {
+    video.value.pause()
+    video.value.removeAttribute('src')
+    video.value.load()
+  }
   player = null
 }
-function startPart(index) {
+function startPart(index, fromStart = false) {
   const previousVolume = video.value?.readyState ? video.value.volume : volume
   release()
   volume = previousVolume
@@ -31,10 +41,12 @@ function startPart(index) {
   if (!item?.rel) { state.value = 'error'; return }
   const element = video.value, version = serial
   state.value = 'loading'
+  bookmark = trackVideoPosition(element, entry.value, item, {fromStart, onResume:seconds => { resumedAt.value = seconds }})
   const nativeUrl = mediaUrl(itemLocation(entry.value, item), item.rel)
   if (item.playback_info_url) {
     player = createRecordingPlayback(element, {
-      infoUrl:item.playback_info_url, nativeUrl, onIndexState:value => { if (serial === version) state.value = value },
+      infoUrl:item.playback_info_url, nativeUrl, startPosition:bookmark?.startPosition,
+      onIndexState:value => { if (serial === version) state.value = value },
     })
     player.ready.then(ready => { if (ready && serial === version) element.play().catch(() => {}) })
   } else {
@@ -57,7 +69,7 @@ async function open() {
     const detail = await api.libraryEntry(props.target.entryId, controller.signal)
     if (serial !== version) return
     entry.value = detail
-    startPart(detail.initial_gallery_index ?? 0)
+    startPart(resumeGalleryIndex(detail, props.target.entryId, props.target.segmentId))
   } catch { if (serial === version) state.value = 'error' }
 }
 function jump(toStart) {
@@ -69,13 +81,12 @@ function metadata(event) {
   else event.target.volume = volume
 }
 function ended() {
-  if (entry.value?.collection && current.value + 1 < entry.value.gallery.length) startPart(current.value + 1)
+  if (entry.value?.collection && current.value + 1 < entry.value.gallery.length) startPart(current.value + 1, true)
 }
 onMounted(() => { opener = document.activeElement; dialog.value.showModal(); open() })
 onBeforeUnmount(() => {
   controller.abort()
   release()
-  if (video.value) { video.value.pause(); video.value.removeAttribute('src'); video.value.load() }
   dialog.value?.close()
   opener?.focus?.({preventScroll:true})
 })
@@ -90,6 +101,7 @@ onBeforeUnmount(() => {
           @error="state='error'" @ended="ended"></video>
         <p v-if="state" class="player-message" role="status">{{ messages[state] }} <button v-if="['error','retry'].includes(state)" @click="open">重试</button></p>
         <footer v-if="target.recordId"><button @click="jump(true)" :disabled="!!state">从头回看</button><button @click="jump(false)" :disabled="!!state">跳到最新片段</button></footer>
+        <footer v-else-if="resumedAt"><button @click="bookmark?.restart()">上次看到 {{ liveDuration(resumedAt) }} · 从头播放</button></footer>
         <nav v-if="parts.length" class="part-list" aria-label="选择录播分段（北京时间）"><button v-for="(part,i) in parts" :key="part.id" :disabled="!part.playable" :aria-pressed="part.gallery_index===current" @click="startPart(part.gallery_index)">分段 {{ i+1 }} · {{ segmentTime(part.started_at) }}</button></nav>
       </div>
     </dialog>

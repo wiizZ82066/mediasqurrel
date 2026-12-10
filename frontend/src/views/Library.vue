@@ -13,7 +13,8 @@ import MediaDetails from '../components/MediaDetails.vue'
 import { mediaProfile, mediaUrl, itemLocation, segmentTime } from '../viewer-presentation.js'
 import { createRecordingPlayback } from '../recording-playback.js'
 import { buildLibraryRows, libraryBatchSize, visibleLibraryRows, mergeLibraryEntries, shouldLoadNextLibraryBatch } from '../library-layout.js'
-import { applyDefaultVolume } from '../playback.js'
+import { applyDefaultVolume, resumeGalleryIndex, trackVideoPosition } from '../playback.js'
+import { liveDuration } from '../live-status.js'
 const route=useRoute(), router=useRouter(), saved=store.libraryState || {}
 const RecycleEntryDialog = defineAsyncComponent(() => import('../components/RecycleEntryDialog.vue'))
 const trashEntry = ref(null)
@@ -35,6 +36,8 @@ let locateController=null, locateSequence=0
 const viewerEl=ref(null), closeButton=ref(null), liveVideo=ref(null), filtersOpen=ref(false), cardLiveId=ref(null), cardLiveVideo=ref(null)
 const openMenuVisible=ref(false), openMenuEl=ref(null), openMenuButton=ref(null), openBusy=ref(false)
 const segmentVideo=ref(null)
+const resumedAt=ref(0)
+let bookmark=null
 const recordingIndexState=ref('')
 let collectionPlaybackSequence=0, continuationVolume=null
 let recordingPlayer=null, recordingReady=Promise.resolve(true)
@@ -217,13 +220,13 @@ async function pollScan() {
 }
 async function startScan() {scanBusy.value=true;try{await api.libraryScan(rootId.value);await pollScan();toast('已开始建立索引，原文件保持原位','info')}catch(e){toast(e.message,'error')}finally{scanBusy.value=false}}
 async function cancelScan(){try{await api.cancelLibraryScan(scan.value.id);await pollScan()}catch(e){toast(e.message,'error')}}
-async function openEntry(id) {
+async function openEntry(id, segmentId) {
   cancelLocate()
   closeOpenMenu()
   stopCardLive()
   if(!gallery.value)restoreFocus=document.activeElement
   detailController?.abort();detailController=new AbortController();const sequence=++detailSequence;detailBusy.value=true;detailError.value='';detailNotice.value=''
-  try{const result=await api.libraryEntry(id,detailController.signal);if(disposed || sequence!==detailSequence)return;stopLive();++collectionPlaybackSequence;continuationVolume=null;gallery.value=result;document.querySelector('.layout')?.setAttribute('inert','');galleryIndex.value=result.initial_gallery_index || 0;livePlaying.value=false;mediaError.value='';await nextTick();closeButton.value?.focus();preloadNeighbors()}
+  try{const result=await api.libraryEntry(id,detailController.signal);if(disposed || sequence!==detailSequence)return;stopLive();++collectionPlaybackSequence;continuationVolume=null;gallery.value=result;document.querySelector('.layout')?.setAttribute('inert','');galleryIndex.value=resumeGalleryIndex(result,id,segmentId);livePlaying.value=false;mediaError.value='';await nextTick();closeButton.value?.focus();preloadNeighbors()}
   catch(e){if(sequence===detailSequence && e.name!=='AbortError')detailError.value=e.message}
   finally{if(sequence===detailSequence)detailBusy.value=false}
 }
@@ -283,14 +286,21 @@ watch(() => segmentVideo.value || liveVideo.value, (video, _, onCleanup) => {
   observer.observe(video.parentElement)
   onCleanup(() => observer.disconnect())
 }, { flush: 'post' })
-function releaseRecording(){recordingPlayer?.dispose();recordingPlayer=null;recordingReady=Promise.resolve(true);recordingIndexState.value=''}
+function releaseRecording(){
+  bookmark?.dispose();bookmark=null;resumedAt.value=0
+  recordingPlayer?.dispose();recordingPlayer=null;recordingReady=Promise.resolve(true);recordingIndexState.value=''
+}
 function prepareRecording(video){
   releaseRecording()
+  bookmark=trackVideoPosition(video,gallery.value,currentItem.value,{
+    fromStart:!!continuationVolume,onResume:seconds=>{resumedAt.value=seconds}
+  })
   if(video && currentItem.value?.playback_info_url){
     mediaError.value=''
     recordingPlayer=createRecordingPlayback(video,{
       infoUrl:currentItem.value.playback_info_url,
       nativeUrl:mediaUrl(currentLocation.value,currentItem.value.rel),
+      startPosition:bookmark?.startPosition,
       onIndexState:state=>{recordingIndexState.value=state}
     })
     recordingReady=recordingPlayer.ready
@@ -319,7 +329,7 @@ function cancelLocate(){++locateSequence;locateController?.abort();locateControl
 async function locateRoute(){
   cancelLocate();++detailSequence;detailController?.abort();detailBusy.value=false;detailError.value='';detailNotice.value=''
   const target={...route.query}
-  if(target.entry_id)return openEntry(String(target.entry_id))
+  if(target.entry_id)return openEntry(String(target.entry_id),target.segment_id)
   const params=target.task_id?{task_id:String(target.task_id)}:target.author && target.entry?{rel_dir:String(target.author)+'/'+String(target.entry),root_id:rootId.value}:null
   if(!params || disposed)return
   const controller=new AbortController();locateController=controller
@@ -480,6 +490,7 @@ onBeforeUnmount(()=>{++collectionPlaybackSequence;releaseRecording();stopCardLiv
                   <button v-if="gallery.gallery.length>1" class="viewer-button gallery-next" :disabled="galleryIndex>=(gallery.gallery.length-1)" aria-label="下一项" @click="navigateMedia(1)"><AppIcon name="chevron-right" :size="22" /></button>
                 </div>
 
+                <button v-if="resumedAt" class="viewer-button viewer-open-toggle resume-playback" @click="bookmark?.restart()">上次看到 {{ liveDuration(resumedAt) }} · 从头播放</button>
                 <nav v-if="visibleThumbnails.length>1" class="gallery-thumbnails" :aria-label="gallery.collection?'选择录播分段':'选择媒体'">
                   <button v-for="item in visibleThumbnails" :key="item.id || item.rel" :class="{ selected:item.index===galleryIndex, 'collection-segment-button':!!gallery.collection }" :aria-label="gallery.collection ? '查看分段 '+segmentNumber(item) : '查看第 '+(item.index+1)+' 项'" :aria-pressed="item.index===galleryIndex" @click="selectMedia(item.index)">
                     <strong v-if="gallery.collection" class="collection-segment-label">分段 {{ segmentNumber(item) }}</strong>

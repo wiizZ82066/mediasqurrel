@@ -87,6 +87,7 @@
 .viewer-open { position:relative; }
 .viewer-open-toggle { width:auto; padding:0 12px; display:flex; gap:7px; font-size:12px; border-radius:99px; white-space:nowrap; }
 .viewer-open-toggle .app-icon { transform:rotate(90deg); }
+.viewer-canvas > .resume-playback { align-self:center; min-height:32px; height:auto; margin-top:6px; }
 .viewer-open-options { position:absolute; z-index:5; right:0; top:calc(100% + 12px); min-width:210px; padding:6px; border:1px solid #ffffff26; border-radius:14px; background:rgba(41,44,52,.98); backdrop-filter:blur(16px); box-shadow:0 12px 40px #0006,inset 0 1px 0 #ffffff08; transform-origin:top right; }
 .viewer-open-options button { display:block; width:100%; padding:11px 12px; border:0; border-radius:8px; background:transparent; color:var(--viewer-text); font-size:13px; text-align:left; white-space:nowrap; cursor:pointer; }
 .viewer-open-options button:hover,.viewer-open-options button:focus-visible { background:#ffffff12; outline-offset:-2px; }

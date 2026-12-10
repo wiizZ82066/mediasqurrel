@@ -158,6 +158,18 @@ test('closing during descriptor fetch aborts it without starting any media reque
   assert.equal(await player.ready,false); assert.equal(signal.aborted,true); assert.equal(video.src,'')
 })
 
+test('archived HLS starts fetching at the bookmark, or at the default when it exceeds the file duration', async () => {
+  for (const [saved, expected] of [[1741,1741],[3000,-1]]) {
+    const Hls = engineDouble()
+    const player = createRecordingPlayback(new Video(), {...sources,startPosition:saved}, {
+      fetch:async () => response({kind:'hls',url:playlist,duration_seconds:2900}),loadEngine:async () => Hls,
+    })
+    assert.equal(await player.ready, true)
+    assert.equal(Hls.instances[0].config.startPosition, expected)
+    player.dispose()
+  }
+})
+
 test('late engine imports cannot start playback after closing or replace the next item', async () => {
   const video=new Video(), pending=deferred(), entered=deferred(), Hls=engineDouble()
   const player=createRecordingPlayback(video,sources,{fetch:async () => response({kind:'hls',url:playlist}),

@@ -7,6 +7,7 @@ import { homeTime, homeThumbnail, nextScanLabel } from '../src/home-presentation
 import { livePresentation } from '../src/live-status.js'
 import { mediaProfile, mediaUrl, itemLocation, segmentTime } from '../src/viewer-presentation.js'
 import { createRecordingPlayback } from '../src/recording-playback.js'
+import { resumeGalleryIndex, trackVideoPosition } from '../src/playback.js'
 import { api as accountApi } from '../src/api.js'
 import { store as accountStore, loginAccount, readAccountStatus, dismissToast } from '../src/store.js'
 import assert from 'node:assert/strict'
@@ -40,11 +41,11 @@ function deferred() {
 
 function mediaDouble() {
   const playback = deferred()
-  return vue.markRaw({
+  return vue.markRaw(Object.assign(new EventTarget(), {
     playback, muted: false, currentTime: 5, plays: 0, pauses: 0,
     play() { this.plays++; return playback.promise },
     pause() { this.pauses++ },
-  })
+  }))
 }
 
 function setupComponent(name, t, savedState = {}, sharedStore = null) {
@@ -62,7 +63,7 @@ function setupComponent(name, t, savedState = {}, sharedStore = null) {
   let taskListener
   const scope = vue.effectScope()
   const env = {
-    mediaProfile, mediaUrl, itemLocation, segmentTime, createRecordingPlayback, MediaDetails: {}, MailSettings: {}, loginAccount, readAccountStatus,
+    mediaProfile, mediaUrl, itemLocation, segmentTime, createRecordingPlayback, resumeGalleryIndex, trackVideoPosition, MediaDetails: {}, MailSettings: {}, loginAccount, readAccountStatus,
     RecordingPlayer: {}, RecordingClock: {}, BackgroundStatus: {},
     ...vue, api, store, scanBadge, liveLabels, liveDuration, liveSize, taskAuthor, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary, removeTaskSummary: () => {}, liveState: monitor => monitor?.runtime_status || monitor?.status, LiveStatus: {},
     setInterval: () => 0, clearInterval: () => {}, homeTime, homeThumbnail, nextScanLabel, livePresentation,

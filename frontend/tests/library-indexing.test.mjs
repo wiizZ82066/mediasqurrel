@@ -9,6 +9,7 @@ import { taskAuthor, taskTitle, taskPlatform, mergeTaskSummary } from '../src/ta
 import { liveLabels, liveDuration, liveSize } from '../src/live-status.js'
 import { mediaProfile, mediaUrl, itemLocation, segmentTime } from '../src/viewer-presentation.js'
 import { createRecordingPlayback } from '../src/recording-playback.js'
+import { resumeGalleryIndex, trackVideoPosition } from '../src/playback.js'
 
 const require = createRequire(new URL('../package.json', import.meta.url))
 const { parse, compileScript, compileTemplate } = require('@vue/compiler-sfc')
@@ -46,7 +47,7 @@ function component(name, t) {
   const timers = new Map()
   const timer = callback => { const id = ++nextTimer; timers.set(id, callback); return id }
   const env = {
-    mediaProfile, mediaUrl, itemLocation, segmentTime, createRecordingPlayback, MediaDetails: {}, RecordingPlayer: {}, RecordingClock: {},
+    mediaProfile, mediaUrl, itemLocation, segmentTime, createRecordingPlayback, resumeGalleryIndex, trackVideoPosition, MediaDetails: {}, RecordingPlayer: {}, RecordingClock: {},
     ...vue, api, store, taskAuthor, taskTitle, taskPlatform, mergeTaskSummary, liveLabels, liveDuration, liveSize, Avatar: {}, toast: (...args) => notices.push(args),
     upsertTaskSummary: () => {}, removeTaskSummary: () => {},
     onTaskEvent: listener => { listeners.add(listener); return () => listeners.delete(listener) },

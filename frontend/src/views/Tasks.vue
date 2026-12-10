@@ -32,7 +32,11 @@ function watchLive(record, fromStart) {
   watching.value = { recordId:record.id, author:record.author, title:record.title, fromStart }
 }
 function watchReplay(task) {
-  watching.value = { entryId:task.metadata.live.entry_id, author:taskAuthor(task), title:taskTitle(task) }
+  watching.value = { entryId:task.metadata.live.entry_id, segmentId:replaySegmentId(task), author:taskAuthor(task), title:taskTitle(task) }
+}
+function replaySegmentId(task) {
+  const live = task.metadata?.live
+  return live?.merged_into && !live.is_aggregate ? live.id : undefined
 }
 const cursor = ref(saved.cursor)
 const nextCursor = ref(saved.nextCursor)
@@ -398,7 +402,10 @@ async function gotoLibrary(task) {
       onIndexing: message => { if (!disposed && sequence === locateSequence) locateNotice.value = message },
     })
     if (disposed || sequence !== locateSequence) return
-    router.push({ path: '/library', query: { entry_id: located.entry_id } })
+    const query = { entry_id: located.entry_id }
+    const segment = replaySegmentId(task)
+    if (segment) query.segment_id = segment
+    router.push({ path: '/library', query })
   } catch (error) {
     if (!disposed && sequence === locateSequence && error.name !== 'AbortError') {
       toast(error.code === 'LIBRARY_INDEXING' ? '媒体库索引仍在同步，可稍后再次查看。' : '无法定位此任务的内容：' + error.message, 'info')

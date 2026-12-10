@@ -148,7 +148,7 @@ export function createGrowingPlayback(video, id, { fromStart, onState }, deps = 
   } }
 }
 
-export function createRecordingPlayback(video, { infoUrl, nativeUrl, onIndexState }, deps = {}) {
+export function createRecordingPlayback(video, { infoUrl, nativeUrl, onIndexState, startPosition = 0 }, deps = {}) {
   const request = deps.fetch || globalThis.fetch
   const controller = new AbortController()
   let disposed = false, engine = null, fallbackUsed = false, restore = null
@@ -213,7 +213,9 @@ export function createRecordingPlayback(video, { infoUrl, nativeUrl, onIndexStat
         else nativeFallback()
         return true
       }
+      // Fetch the saved segment first, including when resuming hours into a replay.
       engine = new Hls({ enableWorker: true, backBufferLength: 15,
+        startPosition: startPosition > 0 && startPosition < info.duration_seconds ? startPosition : -1,
         maxBufferLength: 15, maxMaxBufferLength: 25, maxBufferSize: 24 * 1024 * 1024 })
       return await new Promise(resolve => {
         let settled = false, attached = false
