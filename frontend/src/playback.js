@@ -48,7 +48,7 @@ export function trackVideoPosition(video, entry, item, { fromStart = false, onRe
   const startPosition = fromStart ? 0 : last
   const events = new AbortController()
   const options = { signal: events.signal }
-  let ready = false, engaged = false, lastWrite = 0
+  let ready = false, engaged = false
 
   function restore() {
     if (ready || video.readyState < 1 || !Number.isFinite(video.duration) || video.duration <= 0) return
@@ -67,10 +67,9 @@ export function trackVideoPosition(video, entry, item, { fromStart = false, onRe
   }
   function save() {
     if (!ready || !engaged || !video.readyState || video.error || video.ended || !Number.isFinite(video.currentTime)) return
-    const seconds = Math.max(0, Math.floor(video.currentTime))
+    const seconds = Math.max(0, video.currentTime)
     if (last === seconds) return
     last = seconds
-    lastWrite = performance.now()
     write(key, seconds > 0 ? String(seconds) : null)
   }
   function ended() {
@@ -85,7 +84,7 @@ export function trackVideoPosition(video, entry, item, { fromStart = false, onRe
   video.addEventListener('playing', select, options)
   video.addEventListener('seeked', () => { select(); save() }, options)
   video.addEventListener('timeupdate', () => {
-    if (!video.paused && performance.now() - lastWrite >= 15000) save()
+    if (!video.paused) save()
   }, options)
   video.addEventListener('pause', save, options)
   video.addEventListener('ended', ended, options)

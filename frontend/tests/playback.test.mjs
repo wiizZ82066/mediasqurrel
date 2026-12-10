@@ -63,14 +63,14 @@ test('a collection resumes the watched asset across viewers and preserves explic
   const second = video()
   second.readyState = 0
   const reopened = trackVideoPosition(second, entry, parts[1])
-  assert.equal(reopened.startPosition, 64)
+  assert.equal(reopened.startPosition, 64.8)
   reopened.dispose() // Closing before the media has loaded must preserve the checkpoint.
   const callback = []
   const again = trackVideoPosition(second, entry, parts[1], {onResume:value => callback.push(value)})
   second.readyState = 1
   second.dispatchEvent(new Event('loadedmetadata'))
-  assert.equal(second.currentTime, 64)
-  assert.deepEqual(callback, [64])
+  assert.equal(second.currentTime, 64.8)
+  assert.deepEqual(callback, [64.8])
   again.restart()
   assert.equal(second.currentTime, 0)
   assert.equal(second.paused, false)
@@ -78,28 +78,35 @@ test('a collection resumes the watched asset across viewers and preserves explic
   assert.equal(trackVideoPosition(video(), entry, parts[1]).startPosition, 0)
 })
 
-test('time updates are throttled, page exit saves, and disposed listeners cannot overwrite a bookmark', t => {
-  const {entry, parts, writes, video} = bookmarks(t)
+test('playing updates the durable bookmark immediately, including within the same second', t => {
+  const {entry, parts, values, writes, video} = bookmarks(t)
   const original = globalThis.window
   globalThis.window = new EventTarget()
   t.after(() => original === undefined ? delete globalThis.window : globalThis.window = original)
-  let now = 0
-  t.mock.method(performance, 'now', () => now)
   const v = video(), binding = trackVideoPosition(v, entry, parts[0])
+  const key = 'media-squirrel:playback:video:' + parts[0].id
   v.paused = false
   v.dispatchEvent(new Event('playing'))
-  for (let n = 1; n <= 124; n++) {
-    now += 250
-    v.currentTime = now / 1000
+  for (const seconds of [0.125, 0.375, 0.625, 1.125]) {
+    v.currentTime = seconds
     v.dispatchEvent(new Event('timeupdate'))
+    assert.equal(values.get(key), String(seconds))
   }
-  assert.equal(writes.length, 3) // One segment selection and two periodic saves.
+  const updated = writes.length
+  v.dispatchEvent(new Event('timeupdate'))
+  assert.equal(writes.length, updated)
+  v.currentTime = 0.25
+  v.dispatchEvent(new Event('seeked'))
+  assert.equal(values.get(key), '0.25')
+  v.currentTime = 0.3125
   globalThis.window.dispatchEvent(new Event('pagehide'))
-  assert.equal(writes.length, 4)
+  assert.equal(values.get(key), '0.3125')
   binding.dispose()
   v.currentTime = 99
-  v.dispatchEvent(new Event('seeked'))
-  assert.equal(trackVideoPosition(video(), entry, parts[0]).startPosition, 31)
+  v.dispatchEvent(new Event('timeupdate'))
+  const next = trackVideoPosition(video(), entry, parts[0])
+  assert.equal(next.startPosition, 0.3125)
+  next.dispose()
 })
 
 test('completed videos clear their point, auto-advance starts fresh, and Live photos never create a point', t => {
