@@ -4,7 +4,7 @@ import { scanCoverageNotice, scanStatusText, scanBadge } from '../src/subscripti
 import { liveLabels, liveDuration, liveSize } from '../src/live-status.js'
 import { taskAuthor, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary } from '../src/task-presentation.js'
 import { homeTime, homeThumbnail, nextScanLabel } from '../src/home-presentation.js'
-import { livePresentation } from '../src/live-status.js'
+import { livePresentation, recordingOutcome } from '../src/live-status.js'
 import { mediaProfile, mediaUrl, itemLocation, segmentTime } from '../src/viewer-presentation.js'
 import { createRecordingPlayback } from '../src/recording-playback.js'
 import { resumeGalleryIndex, trackVideoPosition } from '../src/playback.js'
@@ -66,7 +66,7 @@ function setupComponent(name, t, savedState = {}, sharedStore = null) {
     mediaProfile, mediaUrl, itemLocation, segmentTime, createRecordingPlayback, resumeGalleryIndex, trackVideoPosition, MediaDetails: {}, MailSettings: {}, loginAccount, readAccountStatus,
     RecordingPlayer: {}, RecordingClock: {}, BackgroundStatus: {},
     ...vue, api, store, scanBadge, liveLabels, liveDuration, liveSize, taskAuthor, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary, removeTaskSummary: () => {}, liveState: monitor => monitor?.runtime_status || monitor?.status, LiveStatus: {},
-    setInterval: () => 0, clearInterval: () => {}, homeTime, homeThumbnail, nextScanLabel, livePresentation,
+    setInterval: () => 0, clearInterval: () => {}, homeTime, homeThumbnail, nextScanLabel, livePresentation, recordingOutcome,
     toast: () => {}, upsertTaskSummary: () => {}, MaintenancePanel: {}, StartupScreen: {}, refreshSubs: async () => {}, connectWS: () => {}, refreshTasks: async () => {}, dismissToast: () => {},
     onTaskEvent: fn => { taskListener=fn; return () => {} }, onMounted: fn => mounted.push(fn),
     onBeforeUnmount: fn => cleanups.push(fn),
@@ -98,6 +98,40 @@ function setupComponent(name, t, savedState = {}, sharedStore = null) {
     },
   }
 }
+
+test('subscription detail switches within an author and opens only one author at a time', t => {
+  const { state } = setupComponent('Subs', t)
+  state.openPanel(1, 'schedule')
+  state.openPanel(1, 'live')
+  assert.equal(state.shownPanel(1, 'schedule'), false)
+  assert.equal(state.visitedPanel(1, 'schedule'), true)
+  assert.equal(state.shownPanel(1, 'live'), true)
+  state.openPanel(2, 'tags')
+  assert.equal(state.visitedPanel(1, 'live'), false)
+  state.openPanel(2, 'tags')
+  assert.equal(state.shownPanel(2, 'tags'), false)
+})
+
+test('live task cards follow the current list, filters and handoff to history', t => {
+  const { state, store } = setupComponent('Tasks', t)
+  store.activity = { recordings: [{ id:'example', sub_id:5, author:'测试博主', title:'本场直播', status:'recording' }] }
+  assert.deepEqual(state.displayTasks.value.map(task => task.id), ['live-example'])
+  state.query.value = '测试'
+  assert.equal(state.displayTasks.value[0].author_avatar_url, '/api/subs/5/avatar')
+  state.query.value = '无关'
+  assert.equal(state.displayTasks.value.length, 0)
+  state.query.value = ''
+  for (const [field, value, reset] of [['scope','deleted','current'], ['status','success',''], ['cursor','next','']]) {
+    state[field].value = value
+    assert.equal(state.displayTasks.value.length, 0)
+    state[field].value = reset
+  }
+  state.tasks.value = [{id:'live-example', status:'success'}]
+  assert.deepEqual(state.displayTasks.value.map(task => task.status), ['success'])
+  assert.equal(recordingOutcome({status:'interrupted', reason:'network'}), '录制连接中断')
+  assert.equal(recordingOutcome({status:'interrupted', reason:'end_unconfirmed'}), '下播状态待确认')
+  assert.equal(recordingOutcome({status:'completed', reason:'offline'}), '下播后结束')
+})
 
 function gallery() {
   return { root_id: 'test-root', rel_dir: 'author/date', gallery: [

@@ -5,6 +5,15 @@ export const liveLabels = {
   completed:'下播后结束', stopped:'已手动停止', interrupted:'录制中断',
 }
 export function liveState(monitor) { return monitor?.runtime_status || monitor?.status || 'disabled' }
+export function recordingOutcome(record) {
+  if (record.status !== 'interrupted') return liveLabels[record.status] || '状态待确认'
+  if (record.is_aggregate) return '合集 · 末段录制未完整结束'
+  if (!record.entry_id && record.reason === 'offline') return '已下播 · 视频未入库'
+  return ({
+    network: '录制连接中断', end_unconfirmed: '下播状态待确认', shutdown: '程序退出',
+    restart: '程序退出后恢复', disk_full: '存储空间不足', worker_error: '录制异常',
+  })[record.reason] || '录制中断'
+}
 export function liveDuration(value) {
   const n=Math.max(0,Math.floor(Number(value)||0))
   return `${Math.floor(n/3600)}:${String(Math.floor(n/60)%60).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`

@@ -14,7 +14,7 @@ const navItems = [
   { to: '/library', label: '媒体库', icon: 'library' },
   { to: '/subs', label: '订阅', icon: 'subs' },
 ]
-const activeTasks = computed(() => store.tasks.filter(t => ['queued', 'running'].includes(t.status)).length)
+const activeTasks = computed(() => store.tasks.filter(t => ['queued', 'running'].includes(t.status)).length + (store.activity?.recording || 0))
 const showTop = ref(false)
 const contentEl = ref(null)
 const ready = ref(false), bootCompleted = ref(0), bootError = ref(''), bootStage = ref('正在连接本地服务')

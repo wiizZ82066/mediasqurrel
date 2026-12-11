@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { toast } from '../store.js'
 import ActivityProgress from './ActivityProgress.vue'
@@ -7,9 +7,9 @@ import AppIcon from './AppIcon.vue'
 import IntervalPicker from './IntervalPicker.vue'
 import CalendarPlanFields from './CalendarPlanFields.vue'
 import { planDraft, planPayload, addLiveTime } from '../schedule-ui.js'
-import { liveLabels, liveState } from '../live-status.js'
+import { liveLabels, liveState, recordingOutcome } from '../live-status.js'
 
-const props = defineProps({ sub: { type: Object, required: true } })
+const props = defineProps({ sub: { type: Object, required: true }, visible: { type: Boolean, default: true } })
 const emit = defineEmits(['updated'])
 const room = ref(''), enabled = ref(false), interval = ref(60), monitor = ref(null), records = ref([])
 const source=ref('profile'), intervalEnabled=ref(true), calendarEnabled=ref(false), draft=ref(planDraft())
@@ -63,7 +63,12 @@ async function check() { try { const result=await api.checkLive(props.sub.id); t
 async function publish(item) { saving.value=true; try { const result=await api.publishLive(item.id); toast(result.published?'已重新加入媒体库':'仍未完成入库，请查看错误说明',result.published?'success':'error'); await load() } catch(e){toast(e.message,'error')} finally{saving.value=false} }
 async function reveal(item) { try { await api.libraryReveal(item.entry_id) } catch(e){toast(e.message,'error')} }
 async function page(delta) { offset.value=Math.max(0,offset.value+delta*20); await load() }
-onMounted(async()=>{await load(true);if(!disposed)timer=setInterval(()=>load(),5000)})
+function poll() {
+  clearInterval(timer)
+  if (props.visible && !disposed) timer=setInterval(()=>{if(!document.hidden)load()},5000)
+}
+onMounted(()=>{load(true);poll()})
+watch(()=>props.visible, visible=>{poll();if(visible)load()})
 onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
 </script>
 
@@ -105,13 +110,13 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
     <p v-if="!records.length" class="live-help">尚无录播。弹幕保存为 JSONL，仅保留文字、Emoji 和时间，不保存发送者身份。以视频播放位置估算时间轴；采集缺口另存记录，不自动删除。</p>
     <article v-for="item in records" :key="item.id" class="live-record">
       <strong>{{ item.title }}</strong>
-      <p>{{ labels[item.status] || item.status }} · {{ time(item.started_at) }} · {{ duration(item.duration_seconds) }} · {{ size(item.bytes) }}</p>
+      <p>{{ recordingOutcome(item) }} · {{ time(item.started_at) }} · {{ duration(item.duration_seconds) }} · {{ size(item.bytes) }}</p>
       <p v-if="item.quality">实际画质：{{qualities[item.quality] || item.quality}}</p>
       <ActivityProgress v-if="['recording','finalizing'].includes(item.status)" status="running" :progress="{label:item.status==='finalizing'?'正在保存视频与弹幕…':`已录制 ${duration(item.duration_seconds)} · ${size(item.bytes)}`}" label="直播录制进度"/>
       <p v-if="item.chat">弹幕 {{ item.chat.messages || 0 }} 条 · {{ item.chat.status==='captured'?'采集已结束':item.chat.status==='connected'?'采集中':item.chat.status==='captured_with_gaps'?'存在采集缺口':item.chat.status==='write_failed'?'写入失败，已有数据保留':['interrupted','unavailable'].includes(item.chat.status)?'采集未正常结束，已有数据保留':'正在连接或恢复' }}</p>
       <p v-if="item.previous_id">这是相同直播编号的后续分段，前一记录保留。</p>
       <p v-if="item.error" class="live-error">{{ item.error }}</p>
-      <details v-if="item.parts?.length" class="live-parts"><summary>查看 {{item.parts.length}} 个分段与中断记录</summary><div v-for="part in item.parts" :key="part.id"><p>开始 {{time(part.started_at)}} · 收尾 {{time(part.finished_at)}} · {{labels[part.status]}} · {{duration(part.duration_seconds)}} · 弹幕 {{part.chat_messages}} 条</p><p v-if="part.gap_before_seconds > 0">距上一段收尾 {{duration(part.gap_before_seconds)}}，此间未录制。</p><p v-if="part.error" class="live-error">{{part.error}}</p><RouterLink class="btn btn-ghost btn-sm" :to="{path:'/tasks',query:{task:'live-'+part.id}}">原任务记录</RouterLink></div></details>
+      <details v-if="item.parts?.length" class="live-parts"><summary>查看 {{item.parts.length}} 个分段</summary><div v-for="part in item.parts" :key="part.id"><p>开始 {{time(part.started_at)}} · 收尾 {{time(part.finished_at)}} · {{recordingOutcome(part)}} · {{duration(part.duration_seconds)}} · 弹幕 {{part.chat_messages}} 条</p><p v-if="part.gap_before_seconds > 0">距上一段收尾 {{duration(part.gap_before_seconds)}}，此间未录制。</p><p v-if="part.error" class="live-error">{{part.error}}</p><RouterLink class="btn btn-ghost btn-sm" :to="{path:'/tasks',query:{task:'live-'+part.id}}">原任务记录</RouterLink></div></details>
       <div class="live-actions">
         <button class="btn btn-ghost btn-sm" :disabled="active || saving" @click="addTime(item)">{{item.broadcast_started_at?'将开播时间加入检查计划':'将录制时间加入检查计划'}}</button>
         <RouterLink v-if="item.entry_id" class="btn btn-ghost btn-sm" :to="{path:'/library',query:{entry_id:item.entry_id}}">查看媒体库</RouterLink>

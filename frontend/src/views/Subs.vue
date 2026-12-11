@@ -6,18 +6,19 @@ import LiveStatus from '../components/LiveStatus.vue'
 import { liveState } from '../live-status.js'
 const route=useRoute()
 const liveMonitors=ref({}), liveError=ref(''), liveLoaded=ref(false)
-let liveTimer, liveLoading=false
+let liveTimer
+const liveLoading = ref(false)
 const liveCounts=computed(()=>{
   const values=Object.values(liveMonitors.value)
   return {recording:values.filter(m=>['recording','connecting','stalled','finalizing'].includes(liveState(m))).length,
     enabled:values.filter(m=>m.enabled).length, errors:values.filter(m=>liveState(m)==='error').length}
 })
 async function refreshLive(){
-  if(liveLoading || disposed)return
-  liveLoading=true
+  if(liveLoading.value || disposed)return
+  liveLoading.value=true
   try{const data=await api.liveMonitors();if(!disposed){liveMonitors.value=Object.fromEntries(data.items.map(m=>[m.sub_id,m]));liveError.value='';liveLoaded.value=true}}
   catch(e){if(!disposed)liveError.value='录播状态暂未刷新：'+e.message}
-  finally{liveLoading=false}
+  finally{liveLoading.value=false}
 }
 function refreshLiveSettings(){refresh();refreshLive()}
 
@@ -29,7 +30,22 @@ import Avatar from '../components/Avatar.vue'
 import SchedulePanel from '../components/SchedulePanel.vue'
 import LiveRecordingPanel from '../components/LiveRecordingPanel.vue'
 import IntervalPicker from '../components/IntervalPicker.vue'
-const liveExpanded=ref(Number(route.query.live)||null)
+const detailPanel = ref(null)
+function openPanel(id, kind, toggle = true) {
+  const current = detailPanel.value
+  if (toggle && current?.id === id && current.kind === kind) {
+    detailPanel.value = null
+    return
+  }
+  const visited = current?.id === id ? current.visited : []
+  detailPanel.value = { id, kind, visited: visited.includes(kind) ? visited : [...visited, kind] }
+}
+const shownPanel = (id, kind) => detailPanel.value?.id === id && detailPanel.value.kind === kind
+const visitedPanel = (id, kind) => detailPanel.value?.id === id && detailPanel.value.visited.includes(kind)
+watch(() => route.query.live, value => {
+  const id = Number(value)
+  if (Number.isSafeInteger(id) && id > 0) openPanel(id, 'live', false)
+}, { immediate: true })
 import SubscriptionFilterPanel from '../components/SubscriptionFilterPanel.vue'
 import { parseDownloadTags, downloadFilterLabel } from '../subscription-filter.js'
 import { scanCoverageNotice, scanStatusText, scanBadge } from '../subscription-scan.js'
@@ -38,9 +54,9 @@ const batchSubmitting=ref(false)
 const batchRunning=computed(()=>store.subBatch?.status==='running')
 const batchProgress=computed(()=>{const b=store.subBatch;return {label:`已处理 ${b?.completed || 0} / ${b?.total || 0} 位博主`,percent:b?.total?100*b.completed/b.total:100}})
 async function scanAll(){if(batchSubmitting.value || batchRunning.value)return;batchSubmitting.value=true;try{store.subBatch=newerBatch(store.subBatch,await api.refreshAllSubs());toast(store.subBatch.already_running?'全部刷新已在进行':`已安排 ${store.subBatch.total} 位博主；跳过 ${store.subBatch.paused} 位暂停订阅`,'info')}catch(e){toast(e.message,'error')}finally{batchSubmitting.value=false}}
-const loading=ref(true), adding=ref(false), searching=ref(false), onlineResults=ref([]), localAuthors=ref([]), searchOpen=ref(false), searchError=ref(''), needCaptcha=ref(false), activeIndex=ref(-1), scanning=reactive({}), expanded=ref(null)
+const loading=ref(true), adding=ref(false), searching=ref(false), onlineResults=ref([]), localAuthors=ref([]), searchOpen=ref(false), searchError=ref(''), needCaptcha=ref(false), activeIndex=ref(-1), scanning=reactive({})
 const form=reactive({platform:'douyin',nickname:'',blogger_id:'',homepage:'',interval_minutes:30,avatar_url:''})
-const listQuery=ref(''), listPlatform=ref(''), listState=ref(''), addOpen=ref(false), filtersOpen=ref(false), filterExpanded=ref(null), newTags=ref('')
+const listQuery=ref(''), listPlatform=ref(''), listState=ref(''), addOpen=ref(false), filtersOpen=ref(false), newTags=ref('')
 let localAuthorsLoaded=false
 const platformName={douyin:'抖音',weibo:'微博'}
 let debounceTimer=null, blurTimer=null, request=null, searchSequence=0, disposed=false, picking=false
@@ -114,10 +130,25 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(liveTimer);stopSearch();clearTi
     </section>
     <div id="subscription-filters" v-show="filtersOpen" class="list-filters"><input v-model="listQuery" class="input" type="search" aria-label="筛选已有订阅" placeholder="筛选已有订阅：昵称、ID 或主页"><select v-model="listPlatform" class="select" aria-label="筛选订阅平台"><option value="">全部平台</option><option value="weibo">微博</option><option value="douyin">抖音</option></select><select v-model="listState" class="select" aria-label="筛选订阅状态"><option value="">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option><option value="error">上次出错</option></select></div>
     <div v-if="loading" class="card empty"><AppIcon name="subs" :size="60"/><p>正在读取订阅…</p></div><div v-else-if="!shownSubs.length" class="card empty"><AppIcon name="subs" :size="60"/><p>{{ store.subs.length?'没有符合筛选条件的订阅':'还没有订阅博主' }}</p></div>
-    <div v-else class="sub-list"><article v-for="sub in shownSubs" :key="sub.id" class="card sub-card"><div class="sub-head"><a v-if="subscriptionHomepage(sub)" class="author-avatar" :href="subscriptionHomepage(sub)" target="_blank" rel="noopener noreferrer" :aria-label="`打开 ${displayName(sub)} 的主页（新标签页）`"><Avatar :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/></a><Avatar v-else :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/><div class="sub-info"><h2><PlatformLogo :platform="sub.platform" :size="22"/><a v-if="subscriptionHomepage(sub)" class="author-name" :href="subscriptionHomepage(sub)" target="_blank" rel="noopener noreferrer" :aria-label="`打开 ${displayName(sub)} 的主页（新标签页）`">{{ displayName(sub) }}</a><span v-else>{{ displayName(sub) }}</span><button v-if="statusBadge(sub)" class="scan-label" :class="statusBadge(sub).kind" :title="statusBadge(sub).title || '正在扫描此博主的更新'" :aria-expanded="expanded===sub.id" :aria-label="`${statusBadge(sub).text}，查看 ${displayName(sub)} 的扫描记录`" @click="expanded=expanded===sub.id?null:sub.id"><span aria-hidden="true" class="scan-dot"></span>{{statusBadge(sub).text}}</button><LiveStatus v-if="sub.platform==='douyin'" :monitor="liveMonitors[sub.id]" :stale="!!liveError || !liveLoaded" :expanded="liveExpanded===sub.id" @open="liveExpanded=liveExpanded===sub.id?null:sub.id"/></h2></div><label class="switch"><input type="checkbox" :checked="!!sub.enabled" :aria-label="`启用 ${displayName(sub)} 的自动扫描`" @change="toggle(sub)"><span class="track"><span class="thumb"></span></span></label></div><ActivityProgress v-if="isScanning(sub) && scanState(sub)" :status="scanState(sub).status" :progress="scanState(sub).progress" :label="`${displayName(sub)} 扫描进度`"/><p v-if="expanded===sub.id && scanNotice(sub)" class="coverage-notice scan-error" role="status">{{ scanNotice(sub) }}</p><p v-if="sub.last_error" class="error-text scan-error">{{ sub.last_error }}</p><div class="sub-actions"><button class="btn btn-ghost btn-sm" :disabled="isScanning(sub)" @click="scanNow(sub)"><AppIcon name="scan" :size="18"/>{{ isScanning(sub)?'扫描中…':'立即扫描' }}</button><button class="btn btn-ghost btn-sm" :aria-expanded="expanded===sub.id" @click="expanded=expanded===sub.id?null:sub.id">{{ expanded===sub.id?'收起计划与记录':'计划与记录' }}</button><button class="btn btn-ghost btn-sm" :aria-expanded="filterExpanded===sub.id" @click="filterExpanded=filterExpanded===sub.id?null:sub.id">{{ filterExpanded===sub.id?'收起下载标签':'下载标签' }}</button><button v-if="sub.platform==='douyin'" class="btn btn-ghost btn-sm" :aria-expanded="liveExpanded===sub.id" @click="liveExpanded=liveExpanded===sub.id?null:sub.id">{{ liveExpanded===sub.id?'收起直播录制':'直播录制' }}</button><button class="btn btn-danger-ghost btn-sm" :disabled="isScanning(sub)" @click="remove(sub)">删除订阅</button></div><LiveRecordingPanel v-if="liveExpanded===sub.id" :sub="sub" @updated="refreshLiveSettings"/><SubscriptionFilterPanel v-if="filterExpanded===sub.id" :sub="sub" @updated="refresh"/><section v-if="expanded===sub.id" class="scan-details"><p>每 {{ sub.interval_minutes }} 分钟 · 上次 {{ time(sub.last_scan_at) }} · {{ scanStatusText(sub.last_status,sub.scan?.coverage) }}</p><p>{{ downloadFilterLabel(sub.download_filter) }}</p><ActivityProgress v-if="scanState(sub) && !isScanning(sub)" :status="scanState(sub).status" :progress="scanState(sub).progress" :label="`${displayName(sub)} 扫描进度`"/><SchedulePanel :sub="sub" @updated="refresh"/></section></article></div>
+    <div v-else class="sub-list"><article v-for="sub in shownSubs" :key="sub.id" class="card sub-card"><div class="sub-head"><a v-if="subscriptionHomepage(sub)" class="author-avatar" :href="subscriptionHomepage(sub)" target="_blank" rel="noopener noreferrer" :aria-label="`打开 ${displayName(sub)} 的主页（新标签页）`"><Avatar :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/></a><Avatar v-else :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/><div class="sub-info"><h2><PlatformLogo :platform="sub.platform" :size="22"/><a v-if="subscriptionHomepage(sub)" class="author-name" :href="subscriptionHomepage(sub)" target="_blank" rel="noopener noreferrer" :aria-label="`打开 ${displayName(sub)} 的主页（新标签页）`">{{ displayName(sub) }}</a><span v-else>{{ displayName(sub) }}</span><button v-if="statusBadge(sub)" class="scan-label" :class="statusBadge(sub).kind" :title="statusBadge(sub).title || '正在扫描此博主的更新'" :aria-expanded="shownPanel(sub.id,'schedule')" :aria-label="`${statusBadge(sub).text}，查看 ${displayName(sub)} 的扫描记录`" @click="openPanel(sub.id,'schedule')"><span aria-hidden="true" class="scan-dot"></span>{{statusBadge(sub).text}}</button><LiveStatus v-if="sub.platform==='douyin'" :monitor="liveMonitors[sub.id]" :stale="!!liveError || !liveLoaded" :expanded="shownPanel(sub.id,'live')" @open="openPanel(sub.id,'live')"/></h2></div><label class="switch"><input type="checkbox" :checked="!!sub.enabled" :aria-label="`启用 ${displayName(sub)} 的自动扫描`" @change="toggle(sub)"><span class="track"><span class="thumb"></span></span></label></div><ActivityProgress v-if="isScanning(sub) && scanState(sub)" :status="scanState(sub).status" :progress="scanState(sub).progress" :label="`${displayName(sub)} 扫描进度`"/><p v-if="shownPanel(sub.id,'schedule') && scanNotice(sub)" class="coverage-notice scan-error" role="status">{{ scanNotice(sub) }}</p><p v-if="sub.last_error" class="error-text scan-error">{{ sub.last_error }}</p><div class="sub-actions">
+        <button class="btn btn-ghost btn-sm" :disabled="isScanning(sub)" @click="scanNow(sub)"><AppIcon name="scan" :size="18"/>{{ isScanning(sub)?'扫描中…':'立即扫描' }}</button>
+        <button class="btn btn-ghost btn-sm" :aria-controls="'schedule-'+sub.id" :aria-expanded="shownPanel(sub.id,'schedule')" @click="openPanel(sub.id,'schedule')">计划与记录</button>
+        <button class="btn btn-ghost btn-sm" :aria-controls="'tags-'+sub.id" :aria-expanded="shownPanel(sub.id,'tags')" @click="openPanel(sub.id,'tags')">下载标签</button>
+        <button v-if="sub.platform==='douyin'" class="btn btn-ghost btn-sm" :aria-controls="'live-'+sub.id" :aria-expanded="shownPanel(sub.id,'live')" @click="openPanel(sub.id,'live')">直播录制</button>
+        <button class="btn btn-danger-ghost btn-sm" :disabled="isScanning(sub)" @click="remove(sub)">删除订阅</button>
+      </div>
+      <LiveRecordingPanel v-if="visitedPanel(sub.id,'live')" v-show="shownPanel(sub.id,'live')" :id="'live-'+sub.id" :visible="shownPanel(sub.id,'live')" :sub="sub" @updated="refreshLiveSettings"/>
+      <SubscriptionFilterPanel v-if="visitedPanel(sub.id,'tags')" v-show="shownPanel(sub.id,'tags')" :id="'tags-'+sub.id" :sub="sub" @updated="refresh"/>
+      <section v-if="visitedPanel(sub.id,'schedule')" v-show="shownPanel(sub.id,'schedule')" :id="'schedule-'+sub.id" class="scan-details">
+        <p>每 {{ sub.interval_minutes }} 分钟 · 上次 {{ time(sub.last_scan_at) }} · {{ scanStatusText(sub.last_status,sub.scan?.coverage) }}</p>
+        <p>{{ downloadFilterLabel(sub.download_filter) }}</p>
+        <ActivityProgress v-if="scanState(sub) && !isScanning(sub)" :status="scanState(sub).status" :progress="scanState(sub).progress" :label="displayName(sub)+' 扫描进度'"/>
+        <SchedulePanel :sub="sub" @updated="refresh"/>
+      </section></article></div>
   </div>
 </template>
 <style scoped>
+.sub-actions button[aria-expanded="true"] { background:var(--soft-blue, #edf2ff); color:var(--blue); box-shadow:inset 0 0 0 1px currentColor; }
 .scan-label { display:inline-flex;align-items:center;gap:7px;padding:3px 9px;border:1px solid var(--border);border-radius:20px;font:inherit;font-size:11px;line-height:1.7;cursor:pointer;white-space:nowrap; }.scan-label.scanning { color:#31689e;background:#edf5ff; }.scan-label.new { color:#287447;background:#f1f8f4; }.scan-dot { width:7px;height:7px;border-radius:50%;background:currentColor; }.scan-label:focus-visible { outline:2px solid var(--blue);outline-offset:3px; }
 .scan-details { margin-top:16px;font-size:12px;color:var(--text-2);line-height:1.8; }.sub-info h2 { flex-wrap:wrap; }
 .live-overview { display:flex;align-items:center;flex-wrap:wrap;gap:10px 18px;margin-bottom:16px;padding:14px 18px;font-size:13px;line-height:1.7; }.live-overview>span { flex:1;min-width:160px; }.live-overview>button { margin-left:auto; }

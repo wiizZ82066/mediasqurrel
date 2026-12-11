@@ -11,7 +11,7 @@ import ContentText from '../components/ContentText.vue'
 import RecordingClock from '../components/RecordingClock.vue'
 import RecordingPlayer from '../components/RecordingPlayer.vue'
 import { prepareRecordingPlayer } from '../recording-playback.js'
-import { liveLabels, liveDuration, liveSize } from '../live-status.js'
+import { recordingOutcome, liveDuration, liveSize } from '../live-status.js'
 import { taskAuthor, taskAuthorLabel, taskAuthorAvatar, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary } from '../task-presentation.js'
 
 const router = useRouter()
@@ -22,11 +22,19 @@ const query = ref(saved.q)
 const status = ref(saved.status)
 const scope = ref(saved.scope || 'current')
 const watching = ref(null)
-const activeRecordings = computed(() => {
-  if (scope.value === 'deleted' || (status.value && status.value !== 'running')) return []
+const activeRecordings = computed(() => store.activity?.recordings || [])
+const displayTasks = computed(() => {
+  if (cursor.value || scope.value === 'deleted' || (status.value && status.value !== 'running')) return tasks.value
   const term = query.value.trim().toLocaleLowerCase()
-  return (store.activity?.recordings || []).filter(record =>
-    [record.author, record.title, record.id, '抖音录播'].some(value => String(value || '').toLocaleLowerCase().includes(term)))
+  const savedIds = new Set(tasks.value.map(task => task.id))
+  const live = activeRecordings.value.filter(record =>
+    !savedIds.has('live-' + record.id) && [record.author, record.title, 'live-' + record.id, '抖音录播']
+      .some(value => String(value || '').toLocaleLowerCase().includes(term)))
+  return [...live.map(record => ({
+    id: 'live-' + record.id, status: 'running', activeRecording: record, metadata: { live: record },
+    author: record.author, author_avatar_url: record.sub_id ? '/api/subs/' + record.sub_id + '/avatar' : null,
+    display_title: record.title, started_at: record.started_at, broadcast_started_at: record.broadcast_started_at,
+  })), ...tasks.value]
 })
 function watchLive(record, fromStart) {
   watching.value = { recordId:record.id, author:record.author, title:record.title, fromStart }
@@ -159,6 +167,12 @@ async function loadPage({ target = cursor.value, reset = false, restore = false,
     if (sequence === pageSequence) loading.value = false
   }
 }
+
+watch(() => activeRecordings.value.map(record => record.id), (current, before) => {
+  if (!cursor.value && scope.value !== 'deleted' && before.some(id => !current.includes(id))) {
+    loadPage({ target: '', restore: true })
+  }
+})
 
 watch([query, status, scope], (values, old) => {
   clearTimeout(debounceTimer)
@@ -453,23 +467,14 @@ onBeforeUnmount(() => {
     <p v-if="changed" class="update-note" role="status">任务有更新。刷新列表以查看新增任务。</p>
     <p v-if="loading" class="list-message" role="status">正在加载任务…</p>
     <div v-if="error" class="error-box" role="alert">{{ error }} <button class="btn btn-ghost btn-sm" @click="loadPage()">重试</button></div>
-    <section v-if="activeRecordings.length" class="live-now" aria-label="正在录制">
-      <article v-for="record in activeRecordings" :key="record.id" class="card active-recording">
-        <div class="recording-summary"><span class="recording-symbol"><AppIcon name="video" :size="25"/></span>
-          <div><h2>{{ record.author }} <span>{{ liveLabels[record.status] }}</span></h2><p>{{ record.title }}</p></div></div>
-        <div class="recording-controls"><RecordingClock :record="record" :sampled-at="store.activity?.sampledAt"/>
-          <button class="btn btn-primary btn-sm" @pointerenter="prepareRecordingPlayer" @focus="prepareRecordingPlayer" @click="watchLive(record, false)">追看录播</button>
-          <button class="btn btn-ghost btn-sm" @pointerenter="prepareRecordingPlayer" @focus="prepareRecordingPlayer" @click="watchLive(record, true)">从头回看</button></div>
-      </article>
-    </section>
-    <div v-if="!loading && !error && !tasks.length && !activeRecordings.length" class="card empty">
+    <div v-if="!loading && !error && !displayTasks.length" class="card empty">
       <svg class="empty-mark" viewBox="0 0 48 48" fill="none" aria-hidden="true"><rect x="11" y="8" width="26" height="34" rx="5" fill="#e8f1ff" stroke="#5287ca" stroke-width="2"/><path d="M18 19h12M18 26h12M18 33h7" stroke="#5287ca" stroke-width="2" stroke-linecap="round"/><rect x="19" y="5" width="10" height="6" rx="2" fill="#84b1e8"/></svg>
       <p>{{ query || status ? '没有符合条件的任务' : scope === 'deleted' ? '没有已删除的记录' : '还没有下载或录播记录' }}</p>
       <router-link v-if="scope !== 'deleted'" to="/download" class="btn btn-primary">开始下载</router-link>
     </div>
     <div class="task-list" :aria-busy="loading">
-      <article v-for="task in tasks" :key="task.id" class="card task-card">
-        <button class="task-head" :aria-expanded="!!logs[task.id]" :aria-controls="`logs-${task.id}`" :disabled="task.hidden" @click="toggleLogs(task.id)">
+      <article v-for="task in displayTasks" :key="task.id" class="card task-card" :data-recording="task.activeRecording ? task.activeRecording.status : undefined">
+        <component :is="task.activeRecording ? 'div' : 'button'" class="task-head" :aria-expanded="task.activeRecording ? undefined : !!logs[task.id]" :aria-controls="task.activeRecording ? undefined : 'logs-'+task.id" :disabled="task.hidden || undefined" @click="!task.activeRecording && toggleLogs(task.id)">
           <span class="task-info">
             <span class="task-author-row">
               <Avatar :src="taskAuthorAvatar(task)" :name="taskAuthor(task)" :size="34"/>
@@ -483,21 +488,27 @@ onBeforeUnmount(() => {
               <ContentText class="task-title" :text="taskTitle(task)" :platform="taskPlatform(task)"/>
             </span>
           </span>
-          <span class="tag" :class="'tag-' + task.status"><span class="dot"></span>{{ task.metadata?.live ? liveLabels[task.metadata.live.status] : statusText[task.status] || task.status }}</span>
-          <span class="chevron" aria-hidden="true">{{ logs[task.id] ? '−' : '+' }}</span>
-        </button>
+          <span class="tag" :class="'tag-' + task.status"><span class="dot"></span>{{ task.metadata?.live ? recordingOutcome(task.metadata.live) : statusText[task.status] || task.status }}</span>
+          <span v-if="!task.activeRecording" class="chevron" aria-hidden="true">{{ logs[task.id] ? '−' : '+' }}</span>
+        </component>
         <p v-if="task.hidden" class="attempt-note">恢复记录后可查看原有日志。</p>
         <p v-if="task.media_recycled" class="attempt-note">媒体已移入回收站。</p>
         <p v-if="task.parent_task_id" class="attempt-note">第 {{ task.attempt || 2 }} 次尝试 · 原任务 {{ task.parent_task_id }}</p>
-        <p v-if="task.metadata?.live" class="attempt-note">录播 {{liveDuration(task.metadata.live.duration_seconds)}} · {{liveSize(task.metadata.live.bytes)}} · 弹幕 {{task.metadata.live.chat_messages || 0}} 条<span v-if="task.status==='interrupted'"> · 本次录制未完整结束，已有文件保留</span></p>
+        <p v-if="task.activeRecording" class="recording-facts">已录制 <RecordingClock :record="task.activeRecording" :sampled-at="store.activity?.sampledAt"/><span v-if="task.activeRecording.bytes != null"> · {{ liveSize(task.activeRecording.bytes) }}</span></p>
+        <p v-else-if="task.metadata?.live" class="attempt-note">录播 {{liveDuration(task.metadata.live.duration_seconds)}} · {{liveSize(task.metadata.live.bytes)}} · 弹幕 {{task.metadata.live.chat_messages || 0}} 条</p>
         <p v-else-if="task.status === 'interrupted'" class="interrupted-note">程序退出时下载尚未结束。可创建新任务重试，不会自动续传。</p>
         <p v-if="task.error" class="task-error">{{ task.error }}</p>
-        <ActivityProgress :download="!task.metadata?.live" :progress="task.progress" :status="task.status" :label="`${task.script_name}进度`">
+        <ActivityProgress v-if="!task.activeRecording" :download="!task.metadata?.live" :progress="task.progress" :status="task.status" :label="`${task.script_name}进度`">
           <template v-if="task.status === 'success'" #message-suffix>
             <span class="completion-time"> · <time v-if="task.finished_at" :datetime="task.finished_at" :title="task.metadata?.live ? '录制结束时间' : '下载完成时间'">{{ formatTime(task.finished_at) }}</time><span v-else>完成时间未记录</span></span>
           </template>
         </ActivityProgress>
-        <div class="task-actions">
+        <div v-if="task.activeRecording" class="task-actions">
+          <button class="btn btn-primary btn-sm" @pointerenter="prepareRecordingPlayer" @focus="prepareRecordingPlayer" @click="watchLive(task.activeRecording, false)">追看录播</button>
+          <button class="btn btn-ghost btn-sm" @pointerenter="prepareRecordingPlayer" @focus="prepareRecordingPlayer" @click="watchLive(task.activeRecording, true)">从头回看</button>
+          <RouterLink class="btn btn-ghost btn-sm" :to="{ path:'/subs', query:{live:task.activeRecording.sub_id} }">直播录制详情</RouterLink>
+        </div>
+        <div v-else class="task-actions">
           <button v-if="!task.hidden" class="btn btn-ghost btn-sm" @click="toggleLogs(task.id)">{{ logs[task.id] ? '收起日志' : '查看日志' }}</button>
           <button v-if="!task.media_recycled && !task.hidden" class="btn btn-ghost btn-sm" :disabled="revealing[task.id] || noTaskOutputYet(task)" :title="noTaskOutputYet(task) ? '尚未生成内容目录' : '在文件资源管理器中打开任务内容目录'" @click="revealTask(task)"><AppIcon name="folder" :size="18"/>{{revealing[task.id] ? '正在打开…' : '打开文件夹'}}</button>
           <button v-if="isActive(task)" class="btn btn-danger-ghost btn-sm" :disabled="busy[task.id]" @click="act(task, 'cancel')">取消任务</button>
@@ -533,13 +544,14 @@ onBeforeUnmount(() => {
         </section>
       </article>
     </div>
-    <nav v-if="tasks.length || previous.length" class="pagination" aria-label="任务分页"><button class="btn btn-ghost" :disabled="loading || !previous.length" @click="previousPage">上一页</button><span>第 {{ previous.length + 1 }} 页 · 本页 {{ tasks.length }} 条<span v-if="total != null"> · 共 {{ total }} 条</span><small v-if="!loading && !nextCursor">已到最后一页</small></span><button class="btn btn-ghost" :disabled="loading || !nextCursor" @click="nextPage">下一页</button></nav>
+    <nav v-if="displayTasks.length || previous.length" class="pagination" aria-label="任务分页"><button class="btn btn-ghost" :disabled="loading || !previous.length" @click="previousPage">上一页</button><span>第 {{ previous.length + 1 }} 页 · 本页 {{ displayTasks.length }} 条<span v-if="total != null && !activeRecordings.length"> · 共 {{ total }} 条</span><small v-if="!loading && !nextCursor">已到最后一页</small></span><button class="btn btn-ghost" :disabled="loading || !nextCursor" @click="nextPage">下一页</button></nav>
     <RecordingPlayer v-if="watching" :target="watching" @close="watching=null"/>
   </div>
 </template>
 
 <style scoped>
-.live-now { display:grid; gap:10px; margin-bottom:16px; }.active-recording,.recording-summary,.recording-controls { display:flex; align-items:center; gap:12px; }.active-recording { flex-wrap:wrap; justify-content:space-between; padding:16px 20px; }.recording-summary { min-width:0; flex:1 1 210px; }.recording-summary h2 { font-size:15px; }.recording-summary h2 span { margin-left:5px; color:#986126; font-size:12px; font-weight:500; }.recording-summary p { margin-top:3px; font-size:13px; color:var(--text-2); overflow-wrap:anywhere; }.recording-symbol { display:grid; place-items:center; flex:none; width:40px; height:40px; border-radius:10px; background:var(--soft-orange); }.recording-controls { flex-wrap:wrap; gap:8px; }.recording-controls .recording-clock { margin-right:4px; font-size:14px; }
+.recording-facts { margin-top:10px; color:var(--text-2); font-variant-numeric:tabular-nums; }
+.task-card[data-recording] .task-head { cursor:default; }
 .task-filters { display: flex; gap: 16px; align-items: flex-end; margin-bottom: 18px; }
 .task-filters label { display: grid; gap: 7px; font-size: 12.5px; color: var(--text-2); }
 .search-field { flex: 1; min-width: 160px; }
