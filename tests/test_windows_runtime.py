@@ -27,6 +27,10 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.python.write_bytes(b'fixture')
         self.pythonw = self.root / 'pythonw.exe'
         self.pythonw.write_bytes(b'fixture')
+        self.host = self.root / 'MediaSquirrel.exe'
+        self.host.touch()
+        self.host_path = self.stack.enter_context(patch.object(windows.windows_host, 'host_path', return_value=self.host))
+        self.build_host = self.stack.enter_context(patch.object(windows.windows_host, 'ensure_host', return_value=self.host))
         self.stack.enter_context(patch.object(windows, 'IS_WINDOWS', True))
         # Exercise the mocked Windows branch on Linux CI too; never launch it.
         self.stack.enter_context(patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True))
@@ -76,6 +80,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertTrue(status['supported'])
         self.assertTrue(status['available'])
         self.assertFalse(status['enabled'])
+        self.build_host.assert_not_called()
         self.registry.SetValueEx.assert_not_called()
         self.registry.CreateKeyEx.assert_not_called()
 
@@ -86,7 +91,8 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(status['method'], 'shortcut')
         self.assertNotIn(windows.RUN_NAME, self.values)
         command = self.link['target'] + ' ' + self.link['arguments']
-        self.assertIn('pythonw.exe', command)
+        self.assertEqual(self.link['target'], str(self.host))
+        self.assertNotIn('pythonw.exe', command)
         self.assertIn('"' + str(self.source / 'run.py') + '"', command)
         self.assertIn('--no-browser', command)
         self.assertNotIn('--paths-file', command)
@@ -171,13 +177,25 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertTrue(windows.set_startup(True)['enabled'])
         self.assertEqual(self.approvals, {windows._RUN_APPROVAL: blocked})
 
-    def test_disable_still_works_when_pythonw_is_missing(self):
+    def test_disable_still_works_when_runtime_is_missing(self):
         self.values[windows.RUN_NAME] = 'old-launcher'
-        self.pythonw.unlink()
+        self.host_path.side_effect = RuntimeError('runtime missing')
         status = windows.startup_status()
         self.assertTrue(status['enabled'])
         self.assertFalse(status['available'])
         self.assertFalse(windows.set_startup(False)['enabled'])
+
+    def test_failed_upgrade_keeps_existing_pythonw_shortcut_and_windows_switch(self):
+        args = subprocess.list2cmdline([*windows._startup_arguments(), '--autostart'])
+        self.manage_shortcut('write', value={'target': str(self.pythonw), 'arguments': args, 'working_directory': str(self.source)})
+        original = dict(self.link)
+        self.approvals[windows._SHORTCUT_APPROVAL] = (bytes([3]) + bytes(11), self.registry.REG_BINARY)
+        self.assertFalse(windows.startup_status()['matches_current'])
+        self.build_host.side_effect = RuntimeError('compiler unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'compiler unavailable'):
+            windows.set_startup(True)
+        self.assertEqual(self.link, original)
+        self.registry.SetValueEx.assert_not_called()
 
     def test_invalid_enable_and_long_command_do_not_write_registry(self):
         for invalid in ('true', 1, None):
@@ -255,7 +273,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         with patch.object(windows.subprocess, 'Popen') as launch:
             windows.launch_background(['--background', '--port', '9001'])
         argv = launch.call_args.args[0]
-        self.assertEqual(argv[:2], [str(self.pythonw), str(self.source / 'run.py')])
+        self.assertEqual(argv[:2], [str(self.host), str(self.source / 'run.py')])
         self.assertIn('--background-child', argv)
         self.assertNotIn('--background', argv)
         self.assertEqual(launch.call_args.kwargs['cwd'], str(self.source))

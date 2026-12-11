@@ -75,9 +75,9 @@ Set-Location ..
 
 使用已激活的虚拟环境时，启动命令就是 `python run.py`。微博下载器使用 Playwright Chromium；抖音浏览器逻辑优先尝试系统 Chrome，并提供 Chromium 回退。浏览器启动诊断接口仍保留供开发排错，当前设置页不再提供该检测入口。浏览器文件存在不等于已通过启动检测，更不等于平台下载可用。
 
-Windows 也可双击项目内的 `start.bat`。它会固定从自身目录启动，优先使用项目的 `.venv`，否则使用 `PATH` 中的 Python；默认转入 `pythonw.exe` 隐藏后台运行，启动用的命令行窗口会自动关闭。`python run.py` 或 `start.bat --console` 保留控制台，适合排错；`--no-tray`、`--reload` 也保留控制台。缺少 Python 等启动前错误会保留窗口；隐藏运行后的错误会弹出原因和启动日志位置。
+Windows 也可双击项目内的 `start.bat`。它从自身目录启动，优先使用项目的 `.venv`，否则使用 `PATH` 中的 Python。默认隐藏后台运行，启动用的命令行窗口会自动关闭。`python run.py`、`start.bat --console`、`--no-tray` 和 `--reload` 保留控制台，适合排错。缺少 Python 等启动前错误会保留窗口，隐藏运行后的错误会弹出原因和启动日志位置。
 
-Windows 隐藏运行时，启动器使用本机 .NET Framework 的 C# 编译器生成并缓存一个轻量进程宿主，让主服务在任务管理器中显示为 **Media Squirrel**（详细信息页为 `MediaSquirrel.exe`），带松鼠图标。宿主仍加载当前 Python 和虚拟环境，不下载或打包运行时；源码、图标或 Python 环境变化后才重新生成。缺少编译器或校验失败时，会记录原因并回退到 Python 启动。控制台调试模式、下载脚本与浏览器等子进程保留各自原名。
+在 Windows 任务管理器中，登录启动项、托盘服务及其下载、扫描、账号检查和录播工作进程均使用 **Media Squirrel** 名称和松鼠图标，详细信息页显示 `MediaSquirrel.exe`。浏览器和 FFmpeg 使用各自的程序名。启动器用本机 .NET Framework C# 编译器生成，加载当前 Python 环境，并保存在当前用户的本地应用数据目录。旧版用户可在设置中重新核验自启动，更新已有快捷方式。手动后台启动遇到编译或验证失败时会回退到 Python。
 
 首次启动会构建前端。以后启动会检查 `frontend/src`、`public`、构建配置和锁文件的指纹，以及构建资源完整性；只有源码变化或产物缺失、损坏时才运行 `npm run build`，不会每次安装依赖或无条件重建。拉取代码后，若 Python 依赖或前端锁文件变化，请分别重新安装对应依赖；启动器不会代办安装。
 

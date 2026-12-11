@@ -11,7 +11,7 @@ import threading
 import time
 
 from .redaction import redact_text
-from . import startup_shortcut
+from . import startup_shortcut, windows_host
 
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 RUN_NAME = 'MediaSquirrel'
@@ -25,6 +25,10 @@ _startup_lock = threading.Lock()
 
 def console_python(executable=None):
     """Keep downloader pipes functional when the parent uses pythonw.exe."""
+    if executable is None:
+        host = windows_host.current_host()
+        if host:
+            return str(host)
     executable = Path(executable or sys.executable)
     if IS_WINDOWS and executable.name.lower() == 'pythonw.exe':
         console = executable.with_name('python.exe')
@@ -48,7 +52,12 @@ def launch_background(arguments):
     """Launch the same interpreter environment, never a shell command string."""
     from . import config
     args = [arg for arg in arguments if arg not in ('--background', '--console', '--background-child')]
-    return subprocess.Popen([windowless_python(), str(Path(config.SOURCE_DIR) / 'run.py'),
+    try:
+        executable = str(windows_host.ensure_host())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print('[startup] ' + redact_text(str(error)), file=sys.stderr)
+        executable = windowless_python()
+    return subprocess.Popen([executable, str(Path(config.SOURCE_DIR) / 'run.py'),
                              '--background-child', '--no-watchdog', *args],
                             cwd=config.SOURCE_DIR, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -63,7 +72,7 @@ def _startup_arguments():
     script = source / 'run.py'
     if not script.is_file():
         raise RuntimeError('源码启动器 run.py 不存在')
-    args = [windowless_python(), str(script), '--background-child', '--no-browser', '--no-watchdog']
+    args = [str(script), '--background-child', '--no-browser', '--no-watchdog']
     if config.PORT != 8642:
         args += ['--port', str(config.PORT)]
     paths_file = Path(config.PATHS_FILE).resolve()
@@ -74,7 +83,7 @@ def _startup_arguments():
 
 def startup_command():
     """Legacy Run registration; retained for detection and rollback."""
-    command = subprocess.list2cmdline(_startup_arguments())
+    command = subprocess.list2cmdline([windowless_python(), *_startup_arguments()])
     # HKCU Run documents a 260-character limit; count UTF-16 code units.
     # https://learn.microsoft.com/windows/win32/setupapi/run-and-runonce-registry-keys
     if len(command.encode('utf-16-le')) // 2 > 260:
@@ -82,10 +91,11 @@ def startup_command():
     return command
 
 
-def _startup_shortcut():
+def _startup_shortcut(*, install=False):
     from . import config
     args = _startup_arguments()
-    return {'target': args[0], 'arguments': subprocess.list2cmdline([*args[1:], '--autostart']),
+    target = windows_host.ensure_host() if install else windows_host.host_path()
+    return {'target': str(target), 'arguments': subprocess.list2cmdline([*args, '--autostart']),
             'working_directory': str(Path(config.SOURCE_DIR).resolve())}
 
 
@@ -147,7 +157,7 @@ def startup_status():
         legacy_on = actual is not None and _approved(_read_approval(_RUN_APPROVAL))
         status['enabled'] = shortcut_on or legacy_on
         expected = _startup_shortcut()
-        current = startup_shortcut.matches(link, expected) and actual is None
+        current = startup_shortcut.matches(link, expected) and Path(expected['target']).is_file() and actual is None
         status.update(available=True, matches_current=current)
         status['message'] = ('Windows 已禁用此启动项，勾选可重新启用。' if current and not shortcut_on else
                              '已核验 Windows 启动项，登录后在托盘运行。' if current else
@@ -178,7 +188,7 @@ def set_startup(enabled):
     if not IS_WINDOWS or getattr(sys, 'frozen', False):
         raise RuntimeError('开机自启动仅支持 Windows Python 源码运行')
     with _startup_lock:
-        expected = _startup_shortcut() if enabled else None
+        expected = _startup_shortcut(install=True) if enabled else None
         previous_link = startup_shortcut.shortcut()
         previous_command = _registered_command()
         previous_approval = _read_approval(_SHORTCUT_APPROVAL) if enabled else None

@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("Media Squirrel")]
 [assembly: AssemblyDescription("Media Squirrel local media service")]
 [assembly: AssemblyProduct("Media Squirrel")]
+[assembly: AssemblyCompany("Media Squirrel")]
 [assembly: AssemblyVersion("1.0.0.0")]
 
 internal static class MediaSquirrelHost
@@ -21,23 +22,27 @@ internal static class MediaSquirrelHost
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length < 5 || args[0] != "--python" || args[2] != "--dll" || args[4] != "--")
-            return 2;
-        if (!Path.IsPathRooted(args[1]) || !File.Exists(args[1]) ||
-            !Path.IsPathRooted(args[3]) || !File.Exists(args[3]))
+        string python, dll;
+        using (var config = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("PythonRuntime")))
+        {
+            python = config.ReadLine();
+            dll = config.ReadLine();
+        }
+        if (!Path.IsPathRooted(python) || !File.Exists(python) ||
+            !Path.IsPathRooted(dll) || !File.Exists(dll))
             return 2;
         IntPtr argv = IntPtr.Zero;
-        IntPtr[] values = new IntPtr[args.Length - 4];
+        IntPtr[] values = new IntPtr[args.Length + 1];
         try
         {
             // Search the explicit DLL directory and Windows defaults, not CWD.
-            IntPtr library = LoadLibraryExW(args[3], IntPtr.Zero, 0x00000100 | 0x00001000);
+            IntPtr library = LoadLibraryExW(dll, IntPtr.Zero, 0x00000100 | 0x00001000);
             if (library == IntPtr.Zero) return 126;
             IntPtr entry = GetProcAddress(library, "Py_Main");
             if (entry == IntPtr.Zero) return 127;
-            values[0] = Marshal.StringToHGlobalUni(args[1]);
-            for (int index = 5; index < args.Length; index++)
-                values[index - 4] = Marshal.StringToHGlobalUni(args[index]);
+            values[0] = Marshal.StringToHGlobalUni(python);
+            for (int index = 0; index < args.Length; index++)
+                values[index + 1] = Marshal.StringToHGlobalUni(args[index]);
             argv = Marshal.AllocHGlobal((values.Length + 1) * IntPtr.Size);
             for (int index = 0; index < values.Length; index++)
                 Marshal.WriteIntPtr(argv, index * IntPtr.Size, values[index]);

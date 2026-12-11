@@ -393,8 +393,11 @@ def main():
         restart = _serve_or_reopen(args, expected, existing)
     if restart:
         args = [arg for arg in sys.argv[1:] if arg not in ('--autostart', '--no-browser')]
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), *args, '--no-browser'],
-                         cwd=config.SOURCE_DIR, creationflags=subprocess.CREATE_NO_WINDOW if _BACKGROUND else 0)
+        if _BACKGROUND:
+            from app.windows_runtime import launch_background
+            launch_background([*args, '--no-browser'])
+        else:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), *args, '--no-browser'], cwd=config.SOURCE_DIR)
 
 
 def _serve_or_reopen(args, expected, existing):

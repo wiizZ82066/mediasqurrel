@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
@@ -19,13 +20,15 @@ class HostLaunchTests(unittest.TestCase):
         self.stack.enter_context(patch.object(host, 'IS_WINDOWS', True))
         self.stack.enter_context(patch.dict(os.environ, {'MS_BRANDED_HOST': ''}))
         self.stack.enter_context(patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True))
-        self.build = self.stack.enter_context(patch.object(host, 'ensure_host', return_value=(
-            Path('fixture host.exe'), Path('fixture python.exe'), Path('fixture python.dll'))))
+        self.exe = Path('fixture host.exe')
+        self.build = self.stack.enter_context(patch.object(host, 'ensure_host', return_value=self.exe))
         self.launch = self.stack.enter_context(patch.object(subprocess, 'Popen'))
 
     def test_current_host_does_not_recurse_but_parent_marker_does_not_hide_child(self):
-        with patch.dict(os.environ, {'MS_BRANDED_HOST': str(os.getpid())}):
+        with patch.object(host, 'current_host', return_value=self.exe), patch.object(host, 'host_path', return_value=self.exe), \
+                patch('multiprocessing.set_executable') as select:
             self.assertFalse(host.relaunch_if_needed(['--background-child']))
+            select.assert_called_once_with(str(self.exe))
         self.build.assert_not_called()
         self.launch.assert_not_called()
         with patch.dict(os.environ, {'MS_BRANDED_HOST': 'old-parent-pid'}):
@@ -38,9 +41,7 @@ class HostLaunchTests(unittest.TestCase):
         args = ['--background-child', '--paths-file', 'fixture path/中文 config.json', '--port', '9000']
         self.assertTrue(host.relaunch_if_needed(args))
         command = self.launch.call_args.args[0]
-        self.assertEqual(command[:6], ['fixture host.exe', '--python', 'fixture python.exe',
-                                      '--dll', 'fixture python.dll', '--'])
-        self.assertEqual(command[6:], [str(Path(config.SOURCE_DIR) / 'run.py'), *args])
+        self.assertEqual(command, [str(self.exe), str(Path(config.SOURCE_DIR) / 'run.py'), *args])
         self.assertEqual(self.launch.call_args.kwargs['creationflags'], subprocess.CREATE_NO_WINDOW)
         self.assertFalse(self.launch.call_args.kwargs.get('shell', False))
 
@@ -77,12 +78,14 @@ class HostLaunchTests(unittest.TestCase):
 class NativeHostTests(unittest.TestCase):
     def test_native_host_keeps_interpreter_child_pipes_and_repairs_cache(self):
         try:
-            host.host_inputs()
+            _, _, compiler, _ = host.host_inputs()
+            if not compiler.is_file():
+                self.skipTest('No local C# compiler')
         except RuntimeError as error:
             self.skipTest(str(error))
         with tempfile.TemporaryDirectory(prefix='host fixture ') as temporary, \
-                patch.object(config, 'CACHE_DIR', temporary):
-            executable, python, dll = host.ensure_host()
+                patch.dict(os.environ, {'LOCALAPPDATA': temporary}):
+            executable = host.ensure_host()
             result = Path(temporary) / '中文 probe.json'
             script = (
                 'import ctypes,json,os,pathlib,subprocess,sys; '
@@ -95,7 +98,7 @@ class NativeHostTests(unittest.TestCase):
                 '"process":buf.value,"prefix":sys.prefix,"executable":sys.executable,'
                 '"marker":os.environ.get("MS_BRANDED_HOST"),"pid":os.getpid(),'
                 '"child":child.stdout}),encoding="utf-8")')
-            subprocess.run(host.host_command(executable, python, dll, ['-I', '-c', script, str(result)]),
+            subprocess.run([str(executable), '-I', '-c', script, str(result)],
                            check=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
             details = json.loads(result.read_text(encoding='utf-8'))
             self.assertEqual(Path(details['process']), executable)
@@ -103,12 +106,52 @@ class NativeHostTests(unittest.TestCase):
             self.assertEqual(Path(details['prefix']).resolve(), Path(sys.prefix).resolve())
             self.assertEqual(details['marker'], str(details['pid']))
             self.assertEqual(details['child'].strip(), '松')
+            # Exercise the same pipe and spawn entry points used by downloads and scans.
+            worker = Path(temporary) / 'worker probe.py'
+            worker.write_text(dedent('''\
+                import multiprocessing as mp
+                from pathlib import Path
+                import subprocess
+                import sys
+                from _winapi import GetModuleFileName
+
+                def report(conn):
+                    conn.send(GetModuleFileName(0))
+                    conn.close()
+
+                if __name__ == '__main__':
+                    sys.path.insert(0, sys.argv[1])
+                    from app import windows_host, windows_runtime
+                    assert not windows_host.relaunch_if_needed([])
+                    own = Path(GetModuleFileName(0))
+                    assert Path(windows_runtime.console_python()) == own
+                    pipe = subprocess.run([str(own), '-X', 'utf8', '-c',
+                        'import sys; print(sys.stdin.readline().strip()); print("error", file=sys.stderr)'],
+                        input='中文\\n', capture_output=True, encoding='utf-8', timeout=10, check=True)
+                    assert pipe.stdout.strip() == '中文' and pipe.stderr.strip() == 'error'
+                    ctx = mp.get_context('spawn')
+                    read, write = ctx.Pipe(False)
+                    child = ctx.Process(target=report, args=(write,))
+                    child.start()
+                    write.close()
+                    try:
+                        assert read.poll(10) and Path(read.recv()) == own
+                    finally:
+                        read.close()
+                        child.join(5)
+                        if child.is_alive():
+                            child.kill()
+                            child.join()
+                    assert child.exitcode == 0
+                '''), encoding='utf-8')
+            subprocess.run([str(executable), str(worker), config.SOURCE_DIR], check=True, timeout=30,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
             # Reusing a valid cache never invokes the compiler or another probe.
             with patch.object(subprocess, 'run', side_effect=AssertionError('cache was rebuilt')):
-                self.assertEqual(host.ensure_host()[0], executable)
+                self.assertEqual(host.ensure_host(), executable)
             executable.write_bytes(b'broken host cache')
             executable.with_name('verified.json').write_text('{', encoding='utf-8')
-            self.assertEqual(host.ensure_host()[0], executable)
+            self.assertEqual(host.ensure_host(), executable)
             self.assertEqual(executable.read_bytes()[:2], b'MZ')
             self.assertFalse(list(executable.parent.glob('build-*')))
 
