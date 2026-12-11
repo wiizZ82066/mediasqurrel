@@ -35,7 +35,9 @@ let trackedRevision = 0
 let inputRevision = 0
 let pollTimer = null
 let disposed = false
-const browsing = ref(false)
+const browseDialog = ref(null)
+const browseError = ref('')
+const requestedPath = ref('')
 const browsePath = ref('')
 const browseDirs = ref([])
 const browseTarget = ref('')
@@ -184,18 +186,34 @@ const coverUrl = computed(() => entry.value?.cover ? '/api/thumb?' + new URLSear
 function openLibrary() { if (entry.value?.id) router.push({ path:'/library', query:{ entry_id:entry.value.id } }) }
 function openTask() { if (task.value) router.push({ path:'/tasks', query:{ task:task.value.id } }) }
 async function loadBrowse(path) {
-  const sequence = ++browseSequence; browseBusy.value = true
+  const sequence = ++browseSequence
+  requestedPath.value = path
+  browseBusy.value = true
+  browseError.value = ''
   try { const result = await api.browse(path); if(sequence === browseSequence) { browsePath.value = result.current === '.' ? '' : result.current; browseDirs.value = result.dirs } }
-  catch(e) { toast(e.message,'error') }
+  catch(e) { if(sequence === browseSequence) browseError.value = e.message || '目录读取失败' }
   finally { if(sequence === browseSequence) browseBusy.value = false }
 }
-function openBrowser(name) { browseTarget.value=name; browsing.value=true; loadBrowse('') }
-function pickDir(path) { form.value[browseTarget.value]=path; browsing.value=false }
+function openBrowser(name) {
+  browseTarget.value = name
+  browsePath.value = ''
+  browseDirs.value = []
+  browseDialog.value.showModal()
+  loadBrowse('')
+}
+function pickDir(path) { form.value[browseTarget.value]=path; browseDialog.value.close() }
+function tabInBrowser(event) {
+  const controls = browseDialog.value.querySelectorAll('button:enabled')
+  const first = controls[0], last = controls[controls.length - 1]
+  if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+    event.preventDefault()
+    const target = event.shiftKey ? last : first
+    target?.focus()
+  }
+}
 function browseUp() { const parts=browsePath.value.split('/').filter(Boolean); parts.pop(); loadBrowse(parts.join('/')) }
-function onKey(event) { if(event.key === 'Escape') browsing.value=false }
 onMounted(async () => {
   const content = document.querySelector('.content'); if (content) content.scrollTop = 0
-  window.addEventListener('keydown',onKey)
   try { scripts.value=await api.scripts(); const id=scripts.value.some(s=>s.id===selectedId.value)?selectedId.value:scripts.value[0]?.id; selectedId.value=''; if(id) select(id) }
   catch(e) { loadError.value=e.message }
   api.libraryRoots().then(r=>{rootPath.value=r.items?.find(i=>i.id===r.default_root_id)?.path || ''}).catch(()=>{})
@@ -203,7 +221,7 @@ onMounted(async () => {
   await refreshTrackedTask(); if(disposed)return; resumePreview()
   pollTimer=setInterval(()=>{if(!store.wsConnected || ['queued','running'].includes(task.value?.status)) refreshTrackedTask()},5000)
 })
-onBeforeUnmount(()=>{disposed=true; cancelPreview(); clearInterval(pollTimer); unsubscribe(); window.removeEventListener('keydown',onKey)})
+onBeforeUnmount(()=>{disposed=true; ++browseSequence; cancelPreview(); clearInterval(pollTimer); unsubscribe()})
 </script>
 <template>
   <div class="download-view">
@@ -255,7 +273,26 @@ onBeforeUnmount(()=>{disposed=true; cancelPreview(); clearInterval(pollTimer); u
       </section>
       </Transition>
     </div>
-    <div v-if="browsing" class="modal-mask" @click.self="browsing=false"><section class="browse-panel card" role="dialog" aria-modal="true" aria-label="选择输出目录"><div class="browse-head"><button class="btn btn-ghost btn-sm" :disabled="!browsePath || browseBusy" @click="browseUp">上级</button><strong>{{ browsePath || '默认媒体目录' }}</strong><button class="btn btn-ghost btn-sm" @click="browsing=false">关闭</button></div><p class="hint path-hint">{{ rootPath }}</p><div class="browse-list"><p v-if="browseBusy">正在读取目录…</p><p v-else-if="!browseDirs.length" class="muted">此目录没有子目录。</p><div v-for="dir in browseDirs" :key="dir.rel" class="browse-row"><button @click="loadBrowse(dir.rel)"><AppIcon name="folder" :size="22"/>{{ dir.name }}</button><button class="text-button" @click="pickDir(dir.rel)">选择</button></div></div><button class="btn btn-primary btn-sm" :disabled="browseBusy" @click="pickDir(browsePath)">使用当前目录</button></section></div>
+    <dialog ref="browseDialog" class="browse-dialog" aria-label="选择输出目录" @click.self="browseDialog.close()" @keydown.tab="tabInBrowser">
+      <section class="browse-panel card">
+        <div class="browse-head">
+          <button class="btn btn-ghost btn-sm" :disabled="!browsePath || browseBusy" @click="browseUp">上级</button>
+          <strong>{{ browsePath || '默认媒体目录' }}</strong>
+          <button class="btn btn-ghost btn-sm" autofocus @click="browseDialog.close()">关闭</button>
+        </div>
+        <p class="hint path-hint">{{ rootPath }}</p>
+        <div class="browse-list">
+          <p v-if="browseBusy" role="status">正在读取目录…</p>
+          <p v-else-if="browseError" class="error-text" role="alert">{{ browseError }} <button class="text-button" @click="loadBrowse(requestedPath)">重试</button></p>
+          <p v-else-if="!browseDirs.length" class="muted">此目录没有子目录。</p>
+          <div v-else v-for="dir in browseDirs" :key="dir.rel" class="browse-row">
+            <button @click="loadBrowse(dir.rel)"><AppIcon name="folder" :size="22"/>{{ dir.name }}</button>
+            <button class="text-button" :aria-label="'选择 '+dir.name" @click="pickDir(dir.rel)">选择</button>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" :disabled="browseBusy || !!browseError" @click="pickDir(browsePath)">使用当前目录</button>
+      </section>
+    </dialog>
   </div>
 </template>
 <style scoped>
@@ -270,7 +307,11 @@ onBeforeUnmount(()=>{disposed=true; cancelPreview(); clearInterval(pollTimer); u
 .download-preview-enter-from { opacity:0; transform:translateY(10px); }
 .download-preview-leave-active { display:none; }
 .download-activity { border-top:1px solid var(--border); margin-top:24px; padding-top:18px; }.download-activity .result-task { justify-content:space-between; }.download-activity .result-task strong { flex:1; }.download-activity>.btn { margin-top:12px; }
-.platforms { display:flex; gap:10px; margin-bottom:24px; }.platform-choice { flex:1; display:flex; align-items:center; gap:10px; border:1px solid var(--border); border-radius:14px; padding:12px; background:#fff; cursor:pointer; font-size:13px; text-align:left; }.platform-choice.selected { border-color:var(--blue); background:#f1f7fc; }.form-description { color:var(--text-2); font-size:13px; line-height:1.6; margin-bottom:22px; }.field-label { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; }.field-label label { margin:0; }.required,.error-text { color:#bb392d; }.error-text,.clipboard-message { font-size:12px; margin-top:8px; line-height:1.6; }.clipboard-message { color:#47766a; }.main-input { position:relative; }.main-input textarea { min-height:150px; padding-bottom:36px; }.clear-input { position:absolute; right:12px; bottom:12px; border:0; background:#eef0f3; padding:4px 10px; border-radius:8px; font-size:12px; cursor:pointer; }.directory-input { display:flex; gap:8px; }.directory-input .input { min-width:0; }.directory-input .btn { flex-shrink:0; }.path-hint { overflow-wrap:anywhere; }.form-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:22px; }.result-panel h2 { font-size:18px; margin-bottom:22px; }.result-empty { min-height:335px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px; text-align:center; padding:25px 10px; }.result-empty h3 { font-size:17px; }.result-empty p,.muted { color:var(--text-2); font-size:13px; line-height:1.7; }.result-empty.pending { min-height:260px; }.result-task { display:flex; gap:10px; align-items:center; }.result-task>div { min-width:0; flex:1; }.result-task strong { font-size:14px; }.task-id { font:11px Consolas,monospace; color:var(--text-2); overflow-wrap:anywhere; margin-top:4px; }.completed-preview { margin-top:20px; }.cover-button { border:0; width:100%; border-radius:14px; overflow:hidden; cursor:pointer; background:#e9eeec; aspect-ratio:4/3; }.cover-button img { width:100%; height:100%; object-fit:cover; display:block; }.text-cover { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:15px; color:var(--text-2); }.result-caption { margin-top:14px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }.text-button { border:0; background:transparent; color:var(--blue); cursor:pointer; font-size:13px; padding:4px; }.modal-mask { position:fixed; inset:0; z-index:600; background:#19242f55; display:grid; place-items:center; padding:20px; }.browse-panel { width:min(560px,100%); background:#f8f9fb; }.browse-head { display:flex; align-items:center; gap:12px; margin-bottom:12px; }.browse-head strong { flex:1; font-size:13px; overflow-wrap:anywhere; }.browse-list { max-height:48vh; overflow:auto; margin:20px 0; }.browse-row { display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--border); }.browse-row>button:first-child { flex:1; border:0; background:transparent; text-align:left; padding:12px 0; display:flex; align-items:center; gap:10px; cursor:pointer; overflow-wrap:anywhere; }.hint { color:var(--text-2); font-size:12px; line-height:1.6; }
+.platforms { display:flex; gap:10px; margin-bottom:24px; }.platform-choice { flex:1; display:flex; align-items:center; gap:10px; border:1px solid var(--border); border-radius:14px; padding:12px; background:#fff; cursor:pointer; font-size:13px; text-align:left; }.platform-choice.selected { border-color:var(--blue); background:#f1f7fc; }.form-description { color:var(--text-2); font-size:13px; line-height:1.6; margin-bottom:22px; }.field-label { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; }.field-label label { margin:0; }.required,.error-text { color:#bb392d; }.error-text,.clipboard-message { font-size:12px; margin-top:8px; line-height:1.6; }.clipboard-message { color:#47766a; }.main-input { position:relative; }.main-input textarea { min-height:150px; padding-bottom:36px; }.clear-input { position:absolute; right:12px; bottom:12px; border:0; background:#eef0f3; padding:4px 10px; border-radius:8px; font-size:12px; cursor:pointer; }.directory-input { display:flex; gap:8px; }.directory-input .input { min-width:0; }.directory-input .btn { flex-shrink:0; }.path-hint { overflow-wrap:anywhere; }.form-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:22px; }.result-panel h2 { font-size:18px; margin-bottom:22px; }.result-empty { min-height:335px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px; text-align:center; padding:25px 10px; }.result-empty h3 { font-size:17px; }.result-empty p,.muted { color:var(--text-2); font-size:13px; line-height:1.7; }.result-empty.pending { min-height:260px; }.result-task { display:flex; gap:10px; align-items:center; }.result-task>div { min-width:0; flex:1; }.result-task strong { font-size:14px; }.task-id { font:11px Consolas,monospace; color:var(--text-2); overflow-wrap:anywhere; margin-top:4px; }.completed-preview { margin-top:20px; }.cover-button { border:0; width:100%; border-radius:14px; overflow:hidden; cursor:pointer; background:#e9eeec; aspect-ratio:4/3; }.cover-button img { width:100%; height:100%; object-fit:cover; display:block; }.text-cover { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:15px; color:var(--text-2); }.result-caption { margin-top:14px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }.text-button { border:0; background:transparent; color:var(--blue); cursor:pointer; font-size:13px; padding:4px; }
+.browse-dialog { margin:auto; padding:0; width:min(560px,calc(100% - 32px)); max-height:calc(100% - 32px); border:0; border-radius:var(--radius-card,16px); background:transparent; color:var(--text); }
+.browse-dialog::backdrop { background:#19242f55; }
+.browse-panel { width:100%; background:#f8f9fb; }
+.browse-head { display:flex; align-items:center; gap:12px; margin-bottom:12px; }.browse-head strong { flex:1; font-size:13px; overflow-wrap:anywhere; }.browse-list { max-height:48vh; overflow:auto; margin:20px 0; }.browse-row { display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--border); }.browse-row>button:first-child { flex:1; border:0; background:transparent; text-align:left; padding:12px 0; display:flex; align-items:center; gap:10px; cursor:pointer; overflow-wrap:anywhere; }.hint { color:var(--text-2); font-size:12px; line-height:1.6; }
 @media(max-width:1050px) { .download-form,.result-panel { grid-area:auto; }.has-preview .download-form,.result-panel { width:100%; margin-inline-start:0; }.download-preview-enter-active { transition-delay:60ms !important; }.result-empty { min-height:230px; }.cover-button { max-height:420px; } }
 @media(max-width:450px) { .platform-choice { padding:10px 8px; gap:6px; }.platform-choice span { font-size:12px; }.result-task { flex-wrap:wrap; } }
 </style>
