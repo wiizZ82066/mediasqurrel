@@ -48,6 +48,31 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(live_scheduling.cursors({**monitor,**done},now='2026-10-20T12:01:00Z')['next_check_at'],'')
         self.assertTrue(live_scheduling.cursors(monitor,now='2026-10-20T12:00:00Z',active=True)['next_check_at'])
 
+    def test_failed_lookup_honors_interval_and_calendar_without_shortening_a_rate_limit(self):
+        plan = scheduling.normalize_plan(dict(kind='daily', start_date='2026-12-01', times=['23:11'],
+                                             timezone='Asia/Shanghai'))
+        monitor = dict(interval_seconds=300, interval_enabled=True, plan=plan,
+                       next_interval_at='2026-12-11T15:10:10.000+00:00',
+                       next_plan_at='2026-12-11T15:11:00.000+00:00')
+        before = '2026-12-11T15:09:55.000+00:00'
+        after = '2026-12-11T15:10:06.000+00:00'
+        retry = live_scheduling.retry_timing(monitor, 900, now=after, attempted_at=before)
+        self.assertEqual(retry['next_check_at'], monitor['next_interval_at'])
+        self.assertEqual(retry['next_plan_at'], monitor['next_plan_at'])
+        # A request spanning a slot owes one immediate check. The next failed attempt
+        # consumes that slot and still respects the upcoming fixed time.
+        crossed = '2026-12-11T15:10:20.000+00:00'
+        late = live_scheduling.retry_timing(monitor, 900, now=crossed, attempted_at=before)
+        self.assertEqual(late['next_check_at'], crossed)
+        consumed = live_scheduling.retry_timing(monitor, 900, now=crossed, attempted_at=crossed)
+        self.assertEqual(consumed['next_interval_at'], '2026-12-11T15:15:20.000+00:00')
+        self.assertEqual(consumed['next_check_at'], monitor['next_plan_at'])
+        limited = live_scheduling.retry_timing(monitor, 1800, now=after, attempted_at=before, limited=True)
+        self.assertEqual(limited['next_check_at'], '2026-12-11T15:40:06.000+00:00')
+        calendar_only = live_scheduling.retry_timing({**monitor,'interval_enabled':False},900,now=after)
+        self.assertEqual(calendar_only['next_interval_at'], '')
+        self.assertEqual(calendar_only['next_check_at'], monitor['next_plan_at'])
+
     def test_v8_upgrade_preserves_existing_link_and_due(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'test.db'

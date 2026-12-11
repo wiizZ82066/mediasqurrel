@@ -44,11 +44,15 @@ def cursors(monitor, *, now=None, initial=False, active=False):
 def retry_timing(monitor, delay, *, now, attempted_at=None, limited=False):
     now = scheduling.utc(now)
     retry = now + timedelta(seconds=delay)
-    plan_due = monitor.get('next_plan_at') or ''
+    deadlines = monitor
     if attempted_at is not None:
         # Consume only the slots already due when this check started. A slot
         # that came due during the lookup still gets one coalesced check.
-        plan_due = cursors(monitor, now=attempted_at)['next_plan_at']
-    if plan_due and not limited:
-        retry = min(retry, max(now, scheduling.utc(plan_due)))
-    return dict(next_plan_at=plan_due, next_check_at=retry.isoformat(timespec='milliseconds'))
+        deadlines = cursors(monitor, now=attempted_at)
+    interval = (deadlines.get('next_interval_at') or '') if monitor.get('interval_enabled', True) else ''
+    plan_due = deadlines.get('next_plan_at') or ''
+    if not limited:
+        for due in (interval, plan_due):
+            if due:
+                retry = min(retry, max(now, scheduling.utc(due)))
+    return dict(next_interval_at=interval, next_plan_at=plan_due, next_check_at=retry.isoformat(timespec='milliseconds'))
