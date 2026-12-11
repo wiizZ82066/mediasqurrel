@@ -117,6 +117,7 @@ class RoomTests(unittest.TestCase):
             ('HTTP error 403 Forbidden https://cdn.invalid/?token=private', 'http_forbidden'),
             ('HTTP error 503 Service Unavailable', 'http_server'),
             ('Connection timed out', 'network'),
+            ('Stream ends prematurely at 2048', 'network'),
             ('Invalid data found when processing input', 'invalid_media'),
             ('arbitrary secret Cookie: private', ''),
         ):
@@ -142,6 +143,17 @@ class RoomTests(unittest.TestCase):
         for invalid in ({}, {'data':{'data':[]}}, {'data':{'data':[{**base,'status':100}]}}, {'status_code':403}):
             with self.assertRaises(live_douyin.LiveError):
                 live_douyin.parse_room(invalid)
+
+    def test_room_status_can_be_checked_without_a_playable_stream(self):
+        room = {'id_str':'123', 'status':2, 'owner':{'sec_uid':'owner'}}
+        payload = {'data':{'data':[room]}}
+        self.assertEqual(live_douyin.parse_room(payload, status_only=True),
+                         {'live':True, 'session_id':'123', 'owner_id':'owner'})
+        with self.assertRaises(live_douyin.LiveError):
+            live_douyin.parse_room(payload)
+        for invalid in ({'data':{'data':[]}}, {'data':{'data':[{**room, 'id_str':''}]}}):
+            with self.assertRaises(live_douyin.LiveError):
+                live_douyin.parse_room(invalid, status_only=True)
 
     def test_room_and_stream_urls_cannot_target_local_or_arbitrary_hosts(self):
         self.assertEqual(live_douyin.room_url('https://live.douyin.com/123/'), 'https://live.douyin.com/123')
@@ -389,6 +401,134 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
             await live_service._record(record,self.info,owner)
         self.assertEqual(live_store.get_record(record['id'])['status'],'interrupted')
         self.assertEqual(live_service.active_count(),0)
+
+    async def test_terminal_evidence_reaches_files_task_and_monitor(self):
+        source = self.sample()
+        catalog.register_root(str(self.library))
+        unknown = live_douyin.LiveError('fixture unavailable')
+        limited = live_douyin.LiveError('fixture limited', limited=True)
+        cases = [
+            ('immediate end', [{'live':False}], 'offline', 'completed', 'offline'),
+            ('late platform end', [self.info, {'live':False}], 'offline', 'completed', 'offline'),
+            ('another session', [{**self.info,'session_id':'101'}], 'next_session', 'completed', 'waiting'),
+            ('same session, lost connection', [self.info,self.info], 'network', 'interrupted', 'error'),
+            ('unreachable room', [unknown,unknown], 'end_unconfirmed', 'interrupted', 'error'),
+            ('wrong owner', [{**self.info,'owner_id':'other','session_id':'101'}]*2, 'end_unconfirmed', 'interrupted', 'error'),
+            ('rate limit', [limited], 'end_unconfirmed', 'interrupted', 'error'),
+        ]
+        def save_sample(record, _url, _stop, **_):
+            shutil.copyfile(source, live_recorder.prepare(record)/'recording.mp4.part')
+            return dict(result='source_end', code=1, error_code='network', seconds=3, bytes=source.stat().st_size)
+
+        for name, observations, reason, status, monitor_status in cases:
+            with self.subTest(case=name):
+                monitor = live_store.configure(self.sub['id'], self.url, True, 300)
+                record = live_store.create_record(self.sub, self.url, self.info, monitor=monitor)
+                before = live_store.monitor(self.sub['id'])
+                owner = {'record':record,'stop':threading.Event()}
+                live_service._active[self.sub['id']] = owner
+                with (patch.object(live_recorder, 'record_stream', side_effect=save_sample),
+                      patch.object(live_douyin, 'lookup', side_effect=observations) as probe,
+                      patch.object(live_service, 'END_CONFIRM_DELAY', 0),
+                      patch.object(library_service, '_stopping', False),
+                      patch.object(live_service.mail_delivery, 'recording_saved') as receipt):
+                    await live_service._record(record,self.info,owner)
+                self.assertEqual(probe.call_count, len(observations))
+                self.assertTrue(all(call.kwargs['status_only'] for call in probe.call_args_list))
+                if len(observations) > 1:
+                    self.assertFalse(probe.call_args.kwargs['browser_fallback'])
+                saved = live_store.get_record(record['id'])
+                self.assertEqual((saved['reason'],saved['status']), (reason,status))
+                self.assertTrue(saved['entry_id'])
+                self.assertTrue((live_recorder.folder_for(saved)/'recording.mp4').is_file())
+                self.assertEqual(TaskStore().get('live-'+record['id'])['metadata']['live']['reason'], reason)
+                self.assertEqual(receipt.called, status == 'completed')
+                after = live_store.monitor(self.sub['id'])
+                self.assertEqual(after['status'], monitor_status)
+                self.assertEqual((before['next_interval_at'], before['next_plan_at']),
+                                 (after['next_interval_at'], after['next_plan_at']))
+                if reason == 'network' or name == 'rate limit':
+                    from datetime import datetime
+                    delay = (datetime.fromisoformat(after['next_check_at']) - datetime.fromisoformat(after['checked_at'])).total_seconds()
+                    self.assertEqual(delay, 1800 if name == 'rate limit' else 10)
+
+    async def test_local_stop_and_empty_media_do_not_use_platform_evidence(self):
+        record = {'session_id':'100','room_url':self.url}
+        result = {'result':'source_end','code':1,'error_code':'network','seconds':30}
+        with patch.object(live_douyin, 'lookup') as probe:
+            for owner_reason, change, expected in (
+                ('manual', {}, 'manual'), ('shutdown', {}, 'shutdown'), ('offline', {}, 'offline'),
+                ('offline', {'error_code':'disk_full'}, 'disk_full'),
+                ('', {'result':'stop_timeout'}, 'worker_error'), ('', {'seconds':0}, 'worker_error'),
+            ):
+                reason, _ = await live_service._recording_end(record,self.info,{'reason':owner_reason},{**result,**change})
+                self.assertEqual(reason,expected)
+            probe.assert_not_called()
+
+        with patch.object(live_douyin,'lookup',return_value={'live':False}):
+            reason, _ = await live_service._recording_end(record,self.info,{},
+                                                         {**result,'error_code':'invalid_media'})
+            self.assertEqual(reason,'offline')
+
+    async def test_delayed_room_response_cannot_stop_the_next_recorder(self):
+        entered, release = threading.Event(), threading.Event()
+        def slow_lookup(*_, **__):
+            entered.set()
+            release.wait(4)
+            return {'live':False}
+        sub_id = self.sub['id']
+        old = {'session_id':'100','room_url':self.url,'stop':threading.Event()}
+        new = {'session_id':'101','room_url':self.url,'stop':threading.Event()}
+        live_service._active[sub_id] = old
+        try:
+            with patch.object(live_douyin, 'lookup', side_effect=slow_lookup) as probe:
+                check = asyncio.create_task(live_service.check(sub_id))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                finish = asyncio.create_task(live_service._room_check(old, self.url))
+                await asyncio.sleep(0)
+                live_service._active[sub_id] = new
+                release.set()
+                await check
+                self.assertEqual(await finish, {'live':False})
+                self.assertFalse(new['stop'].is_set())
+                probe.assert_called_once()
+        finally:
+            release.set()
+            live_service._active.pop(sub_id,None)
+
+    async def test_healthy_video_skips_only_internal_heartbeats(self):
+        from app import scheduling
+        sub_id = self.sub['id']
+        plan = scheduling.normalize_plan({'kind':'daily','start_date':'2026-01-01','times':['12:00'],
+                                          'timezone':'Asia/Shanghai'})
+        monitor = live_store.configure(sub_id,self.url,True,300,plan=plan)
+        live_store.create_record(self.sub,self.url,self.info,monitor=monitor)
+        tick = time.monotonic()
+        owner = {'session_id':'100','room_url':self.url,'stop':threading.Event(),
+                 'seconds':90,'progress_at':tick,'room_checked_at':tick}
+        live_service._active[sub_id] = owner
+        try:
+            with patch.object(live_douyin,'lookup',return_value=self.info) as probe:
+                before = live_store.monitor(sub_id)
+                await live_service.check(sub_id, scheduled=True)
+                probe.assert_not_called()
+                after = live_store.monitor(sub_id)
+                for key in ('checked_at','next_interval_at','next_plan_at','interval_seconds','plan'):
+                    self.assertEqual(before[key],after[key])
+                live_service.request_check(sub_id)
+                await live_service.check(sub_id, scheduled=True)
+                probe.assert_called_once()
+                for i,key in enumerate(('next_plan_at','next_interval_at'), 2):
+                    live_store.update_monitor(sub_id,**{key:'2000-01-01T00:00:00.000+00:00'})
+                    await live_service.check(sub_id, scheduled=True)
+                    self.assertEqual(probe.call_count,i)
+                owner['room_checked_at'] -= 301
+                await live_service.check(sub_id, scheduled=True)
+                owner['progress_at'] -= 15
+                await live_service.check(sub_id, scheduled=True)
+                self.assertEqual(probe.call_count,5)
+        finally:
+            live_service._active.pop(sub_id,None)
 
     async def test_empty_stream_retains_cause_and_backs_off_without_reset_on_lookup(self):
         live_store.configure(self.sub['id'], self.url, True, 360)

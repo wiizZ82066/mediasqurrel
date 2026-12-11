@@ -4,7 +4,7 @@ import { scanCoverageNotice, scanStatusText, scanBadge } from '../src/subscripti
 import { liveLabels, liveDuration, liveSize } from '../src/live-status.js'
 import { taskAuthor, taskTitle, taskPlatform, taskContentTime, mergeTaskSummary } from '../src/task-presentation.js'
 import { homeTime, homeThumbnail, nextScanLabel } from '../src/home-presentation.js'
-import { livePresentation, recordingOutcome } from '../src/live-status.js'
+import { livePresentation, recordingOutcome, laterOfflineCheck } from '../src/live-status.js'
 import { mediaProfile, mediaUrl, itemLocation, segmentTime } from '../src/viewer-presentation.js'
 import { createRecordingPlayback } from '../src/recording-playback.js'
 import { resumeGalleryIndex, trackVideoPosition } from '../src/playback.js'
@@ -131,6 +131,11 @@ test('live task cards follow the current list, filters and handoff to history', 
   assert.equal(recordingOutcome({status:'interrupted', reason:'network'}), '录制连接中断')
   assert.equal(recordingOutcome({status:'interrupted', reason:'end_unconfirmed'}), '下播状态待确认')
   assert.equal(recordingOutcome({status:'completed', reason:'offline'}), '下播后结束')
+  const monitor = {status:'offline',checked_at:'2026-12-11T14:02Z',
+    record:{id:'last',status:'interrupted',finished_at:'2026-12-11T14:00Z'}}
+  assert.equal(laterOfflineCheck({id:'older'},monitor),'')
+  assert.equal(laterOfflineCheck({id:'collection',parts:[{id:'last'}]},monitor),monitor.checked_at)
+  assert.equal(laterOfflineCheck({id:'last'},{...monitor,checked_at:'2026-12-11T13:59Z'}),'')
 })
 
 function gallery() {

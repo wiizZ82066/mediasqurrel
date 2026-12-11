@@ -7,7 +7,7 @@ import AppIcon from './AppIcon.vue'
 import IntervalPicker from './IntervalPicker.vue'
 import CalendarPlanFields from './CalendarPlanFields.vue'
 import { planDraft, planPayload, addLiveTime } from '../schedule-ui.js'
-import { liveLabels, liveState, recordingOutcome } from '../live-status.js'
+import { liveLabels, liveState, recordingOutcome, laterOfflineCheck } from '../live-status.js'
 
 const props = defineProps({ sub: { type: Object, required: true }, visible: { type: Boolean, default: true } })
 const emit = defineEmits(['updated'])
@@ -111,6 +111,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
     <article v-for="item in records" :key="item.id" class="live-record">
       <strong>{{ item.title }}</strong>
       <p>{{ recordingOutcome(item) }} · {{ time(item.started_at) }} · {{ duration(item.duration_seconds) }} · {{ size(item.bytes) }}</p>
+      <p v-if="laterOfflineCheck(item, monitor)" class="live-help">平台最近一次检查已确认下播（{{time(monitor.checked_at)}}）。</p>
       <p v-if="item.quality">实际画质：{{qualities[item.quality] || item.quality}}</p>
       <ActivityProgress v-if="['recording','finalizing'].includes(item.status)" status="running" :progress="{label:item.status==='finalizing'?'正在保存视频与弹幕…':`已录制 ${duration(item.duration_seconds)} · ${size(item.bytes)}`}" label="直播录制进度"/>
       <p v-if="item.chat">弹幕 {{ item.chat.messages || 0 }} 条 · {{ item.chat.status==='captured'?'采集已结束':item.chat.status==='connected'?'采集中':item.chat.status==='captured_with_gaps'?'存在采集缺口':item.chat.status==='write_failed'?'写入失败，已有数据保留':['interrupted','unavailable'].includes(item.chat.status)?'采集未正常结束，已有数据保留':'正在连接或恢复' }}</p>

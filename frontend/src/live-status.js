@@ -1,16 +1,26 @@
 export const liveLabels = {
   disabled:'未开启录播', waiting:'开播状态待检查', offline:'未开播', capacity:'已开播 · 等待录制空位',
   error:'开播状态待确认', checking:'检查直播中', connecting:'已开播 · 正在连接', recording:'已开播 · 录制中',
-  stalled:'视频暂未更新', finalizing:'正在保存', recovering:'正在恢复录播',
+  stalled:'视频暂未更新', stale:'录播状态待刷新', finalizing:'正在保存', recovering:'正在恢复录播',
   completed:'下播后结束', stopped:'已手动停止', interrupted:'录制中断',
 }
 export function liveState(monitor) { return monitor?.runtime_status || monitor?.status || 'disabled' }
+export function laterOfflineCheck(record, monitor) {
+  const last = monitor?.record
+  if (monitor?.status !== 'offline' || last?.status !== 'interrupted'
+      || !(Date.parse(monitor.checked_at) > Date.parse(last.finished_at))) return ''
+  return (record.id === last.id || record.parts?.some(part => part.id === last.id)) ? monitor.checked_at : ''
+}
 export function recordingOutcome(record) {
+  if (record.is_aggregate && record.status === 'completed' && record.chat_status === 'captured_with_gaps') {
+    return '本场已结束 · 合集含缺口'
+  }
+  if (record.reason === 'next_session') return record.status === 'completed' ? '上一场直播已结束' : '本场已结束 · 视频未入库'
   if (record.status !== 'interrupted') return liveLabels[record.status] || '状态待确认'
   if (record.is_aggregate) return '合集 · 末段录制未完整结束'
   if (!record.entry_id && record.reason === 'offline') return '已下播 · 视频未入库'
   return ({
-    network: '录制连接中断', end_unconfirmed: '下播状态待确认', shutdown: '程序退出',
+    network: '录制连接中断', disconnect: '录制连接提前结束', end_unconfirmed: '下播状态待确认', shutdown: '程序退出',
     restart: '程序退出后恢复', disk_full: '存储空间不足', worker_error: '录制异常',
   })[record.reason] || '录制中断'
 }

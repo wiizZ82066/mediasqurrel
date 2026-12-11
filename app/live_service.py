@@ -12,6 +12,7 @@ from . import live_playback
 
 MAX_RECORDINGS = 2
 MAX_CHECKS = 2
+END_CONFIRM_DELAY = 2
 _runner = None
 _stopping = False
 _checks = {}
@@ -21,9 +22,12 @@ _publishing = set()
 _recovering = False
 
 REASONS = {
-    'offline': '平台已确认下播。', 'manual': '用户停止录制，自动录播已关闭。',
+    'offline': '平台已确认下播。', 'next_session': '平台已确认博主切换到新的直播场次。',
+    'manual': '用户停止录制，自动录播已关闭。',
     'shutdown': '程序退出，已保留收到的内容；下次启动重新检查。',
     'disconnect': '直播连接提前结束，平台未确认下播；已有片段保留，将自动重试并归入录播合集。',
+    'network': '直播间仍在播，录制连接中断。已收到的内容按独立分段保存。',
+    'end_unconfirmed': '录制已结束，尚未取得平台的下播确认。已收到的内容按独立分段保存。',
     'disk_full': '剩余空间不足 2 GiB，已停止录制并关闭此博主自动录播。',
     'worker_error': '录制未正常结束，请检查网络和录播组件；已有文件保留。',
     'restart': '上次程序异常退出，恢复了已收到的内容，不代表完整直播。',
@@ -50,6 +54,8 @@ def active_recordings():
         if record:
             items.append({'id': record['id'], 'sub_id': sub_id, 'author': record['author'],
                           'title': record['title'], 'started_at': record['started_at'],
+                          'broadcast_started_at': record.get('broadcast_started_at'),
+                          'bytes': owner.get('bytes', record.get('bytes', 0)),
                           'status': recording_state(owner, record, now),
                           'duration_seconds': owner.get('seconds', 0),
                           'progress_age': max(0, now - owner.get('progress_at', now))})
@@ -60,13 +66,15 @@ def busy():
     return bool(_active or _checks or _publishing or _recovering)
 
 
-def _failure(sub_id, message, *, limited=False, recording=False, attempted_at=None):
+def _failure(sub_id, message, *, limited=False, recording=False, reconnect=False, attempted_at=None):
     monitor = live_store.monitor(sub_id)
     if not monitor:
         return
     failures = monitor['failures'] + 1
     base = 30 if recording else monitor['interval_seconds']
     delay = 1800 if limited else min(900, base * 2 ** min(failures, 5))
+    if reconnect and failures == 1 and not limited:
+        delay = 10
     now = db.utc_now()
     timing = live_scheduling.retry_timing(monitor, delay, now=now, attempted_at=attempted_at, limited=limited)
     live_store.update_monitor(sub_id, status='error' if monitor['enabled'] else 'disabled', error=message,
@@ -116,50 +124,106 @@ async def _publish(record, status, reason):
         await _sync_task(live_store.get_record(record['id']))
 
 
+def _session_end(current, session_id, owner_id):
+    if current['live'] is False:
+        return 'offline'
+    if not owner_id or current.get('owner_id') != owner_id or not current.get('session_id'):
+        raise live_douyin.LiveError('无法核实当前直播的博主与场次')
+    return 'next_session' if current['session_id'] != session_id else ''
+
+
+def _end_status(reason):
+    return {'offline': 'completed', 'next_session': 'completed', 'manual': 'stopped'}.get(reason, 'interrupted')
+
+
+async def _room_check(owner, url):
+    # The scheduled check and the recorder can observe the same EOF concurrently.
+    pending = owner.get('room_check')
+    if pending is None:
+        pending = asyncio.create_task(asyncio.to_thread(live_douyin.lookup, url, status_only=True))
+        owner['room_check'] = pending
+    try:
+        return await pending
+    finally:
+        if owner.get('room_check') is pending:
+            owner.pop('room_check')
+
+
+async def _recording_end(record, info, owner, result):
+    """Classify the writer and the broadcast separately. Only a room response confirms an end."""
+    code = result.get('error_code')
+    if result['result'] == 'disk_full' or code == 'disk_full':
+        return 'disk_full', False
+    if result['result'] in ('worker_error', 'stop_timeout') or code == 'unsupported_codec':
+        return 'worker_error', False
+    if owner.get('reason'):
+        return owner['reason'], False
+    if not result.get('seconds') or code == 'http_limited':
+        return 'worker_error', code == 'http_limited'
+
+    # The stream endpoint can close before the room status changes. Confirm again
+    # once after a short grace period; the follow-up must not open another browser.
+    same_session = False
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(END_CONFIRM_DELAY)
+        if owner.get('reason'):
+            return owner['reason'], False
+        try:
+            if attempt:
+                current = await asyncio.to_thread(live_douyin.lookup, record['room_url'],
+                                                  status_only=True, browser_fallback=False)
+            else:
+                current = await _room_check(owner, record['room_url'])
+            if owner.get('reason'):
+                return owner['reason'], False
+            end = _session_end(current, record['session_id'], info.get('owner_id'))
+            if end:
+                return end, False
+            same_session = True
+        except live_douyin.LiveError as failure:
+            if owner.get('reason'):
+                return owner['reason'], False
+            if failure.limited:
+                return 'end_unconfirmed', True
+    if not same_session:
+        return 'end_unconfirmed', False
+    if code in ('network', 'stream_stalled', 'http_server', 'http_missing') or result['result'] == 'stalled':
+        return 'network', False
+    return ('worker_error' if result['code'] or code in ('invalid_media', 'http_forbidden') else 'disconnect'), False
+
+
 async def _record(record, info, owner):
     sub_id = record['sub_id']
     status, reason = 'interrupted', 'worker_error'
     result = {}
+    limited = False
     finished = asyncio.Event()
     preview_index = asyncio.create_task(live_playback.warm_recording(record['id'], owner, finished))
     def progress(value):
         seconds = max(0, float(value.get('seconds', 0)))
+        owner['bytes'] = max(owner.get('bytes', 0), int(value.get('bytes', 0)))
         if seconds > owner.get('seconds', 0):
             owner.update(seconds=seconds, progress_at=time.monotonic())
     try:
         result = await asyncio.to_thread(live_recorder.record_stream, record, info['stream_url'], owner['stop'],
                                          on_progress=progress)
+        owner['finalizing'] = True
+        finished.set()
         live_store.update_record(record['id'], bytes=max(0, int(result.get('bytes', 0))),
                                  duration_seconds=max(0, float(result.get('seconds', 0))),
                                  chat_status=(result.get('chat') or {}).get('status', 'unavailable'),
                                  chat_messages=(result.get('chat') or {}).get('messages', 0))
-        reason = owner.get('reason') or 'disconnect'
-        if result['result'] == 'disk_full':
-            reason = 'disk_full'
-            live_store.update_monitor(sub_id, enabled=0)
-        elif result['result'] in ('worker_error', 'stop_timeout'):
-            reason = 'worker_error'
-        elif result['code'] != 0:
-            reason = 'worker_error'
-        elif result['result'] == 'source_end' and not owner.get('reason'):
-            try:
-                current = await asyncio.to_thread(live_douyin.lookup, record['room_url'])
-                if not current['live'] or current['session_id'] != record['session_id']:
-                    reason = 'offline'
-            except live_douyin.LiveError:
-                pass
-        status = 'completed' if reason == 'offline' else 'stopped' if reason == 'manual' else 'interrupted'
-        if result['code'] != 0 and status in ('completed', 'stopped'):
-            status, reason = 'interrupted', 'worker_error'
+        reason, limited = await _recording_end(record, info, owner, result)
+        status = _end_status(reason)
         code = result.get('error_code')
         if reason == 'disk_full':
-            live_store.update_record(record['id'], error=REASONS['disk_full'])
-        elif result['code'] != 0:
-            live_store.update_record(record['id'], error=ERRORS.get(code, ERRORS['ffmpeg_error']))
-        elif not result.get('seconds') and not owner.get('reason'):
-            live_store.update_record(record['id'], error=ERRORS['no_video'])
-        elif status == 'interrupted':
-            live_store.update_record(record['id'], error=ERRORS.get(code) or REASONS[reason])
+            live_store.update_monitor(sub_id, enabled=0)
+        if status == 'interrupted':
+            message = REASONS[reason]
+            if reason == 'worker_error':
+                message = ERRORS.get(code) or (ERRORS['no_video'] if not result.get('seconds') else message)
+            live_store.update_record(record['id'], error=message)
     except Exception:
         live_store.update_record(record['id'], error=REASONS['worker_error'])
     finally:
@@ -178,19 +242,35 @@ async def _record(record, info, owner):
             if monitor:
                 if status == 'interrupted' or not published:
                     saved = live_store.get_record(record['id'])
-                    _failure(sub_id, saved['error'] or REASONS[reason], recording=True,
-                             limited=result.get('error_code') == 'http_limited')
+                    _failure(sub_id, saved['error'] or REASONS[reason], recording=True, limited=limited,
+                             reconnect=published and reason in ('network', 'disconnect'))
                 else:
-                    live_store.update_monitor(sub_id, status='waiting' if monitor['enabled'] else 'disabled',
-                        error='', failures=0, **live_scheduling.cursors(monitor))
+                    resting = 'offline' if reason == 'offline' else 'waiting'
+                    timing = live_scheduling.cursors(monitor)
+                    if reason == 'next_session':
+                        timing['next_check_at'] = db.utc_now()
+                    live_store.update_monitor(sub_id, status=resting if monitor['enabled'] else 'disabled',
+                        error='', failures=0, **timing)
             await _notify(record, status if published else 'interrupted', reason)
         finally:
             await asyncio.gather(preview_index, return_exceptions=True)
-            _active.pop(sub_id, None)
+            if _active.get(sub_id) is owner:
+                _active.pop(sub_id)
             await task_manager.broadcast({'type': 'activity_changed'})
 
 
-async def check(sub_id):
+def _healthy_between_checks(owner, monitor, attempted_at):
+    """Fresh video covers an internal heartbeat, never a user's scheduled slot."""
+    if monitor['status'] != 'recording' or monitor['failures'] or not owner.get('seconds'):
+        return False
+    if any(due and due <= attempted_at for due in (monitor['next_interval_at'], monitor['next_plan_at'])):
+        return False
+    now = time.monotonic()
+    return (now - owner.get('progress_at', float('-inf')) < 10 and
+            now - owner.get('room_checked_at', float('-inf')) < 300)
+
+
+async def check(sub_id, *, scheduled=False):
     if _stopping or config.MAINTENANCE_ACTIVE:
         return
     monitor = live_store.monitor(sub_id)
@@ -198,9 +278,16 @@ async def check(sub_id):
     if not monitor or not monitor['enabled'] or not sub or sub['platform'] != 'douyin':
         return
     attempted_at = db.utc_now()
+    owner = _active.get(sub_id)
+    if owner and (owner.get('finalizing') or owner['stop'].is_set()):
+        return
     try:
-        if sub_id in _active:
-            info = await asyncio.to_thread(live_douyin.lookup, _active[sub_id]['room_url'])
+        if owner:
+            manual = owner.pop('manual_check', False)
+            if scheduled and not manual and _healthy_between_checks(owner, monitor, attempted_at):
+                live_store.update_monitor(sub_id, **live_scheduling.cursors(monitor, now=attempted_at, active=True))
+                return
+            info = await _room_check(owner, owner['room_url'])
         elif monitor['source'] == 'profile':
             info = await asyncio.to_thread(live_douyin.lookup_blogger, sub['blogger_id'], quality=monitor['quality'])
         else:
@@ -208,16 +295,19 @@ async def check(sub_id):
         # Re-read after network wait: disable/delete/shutdown may have happened.
         latest = live_store.monitor(sub_id)
         if (_stopping or config.MAINTENANCE_ACTIVE or not latest or not latest['enabled'] or
+                _active.get(sub_id) is not owner or (owner and (owner.get('finalizing') or owner['stop'].is_set())) or
                 any(latest[key] != monitor[key] for key in ('source', 'room_url', 'quality'))):
             return
         now = db.utc_now()
-        if sub_id in _active:
-            recovered = dict(error='', failures=0) if _active[sub_id].get('seconds', 0) >= 30 else {}
+        if owner:
+            end = _session_end(info, owner['session_id'], sub['blogger_id'])
+            owner['room_checked_at'] = time.monotonic()
+            recovered = dict(error='', failures=0) if owner.get('seconds', 0) >= 30 else {}
             live_store.update_monitor(sub_id, status='recording', checked_at=now, **recovered,
                                       **live_scheduling.cursors(latest, now=now, active=True))
-            if not info['live'] or info['session_id'] != _active[sub_id]['session_id']:
-                _active[sub_id]['reason'] = 'offline'
-                _active[sub_id]['stop'].set()
+            if end:
+                owner['reason'] = end
+                owner['stop'].set()
             return
         if not info['live']:
             live_store.update_monitor(sub_id, status='offline', error='', failures=0, checked_at=now,
@@ -239,7 +329,8 @@ async def check(sub_id):
             raise live_douyin.LiveError(REASONS['disk_full'])
         live_recorder.ffmpeg_exe()
         url = live_douyin.room_url(info.get('room_url') or monitor['room_url'])
-        owner = {'stop': threading.Event(), 'reason': '', 'session_id': info['session_id'], 'room_url':url}
+        owner = {'stop': threading.Event(), 'reason': '', 'session_id': info['session_id'], 'room_url':url,
+                 'room_checked_at': time.monotonic()}
         record = live_store.create_record(sub, url, info, monitor=latest)
         owner['record'] = record
         worker = _record(record, info, owner)
@@ -253,7 +344,8 @@ async def check(sub_id):
         _active[sub_id] = owner
         await task_manager.broadcast({'type': 'activity_changed'})
     except live_douyin.LiveError as error:
-        _failure(sub_id, str(error), limited=error.limited, attempted_at=attempted_at)
+        if _active.get(sub_id) is owner and not (owner and (owner.get('finalizing') or owner['stop'].is_set())):
+            _failure(sub_id, str(error), limited=error.limited, attempted_at=attempted_at)
     except Exception:
         _failure(sub_id, '直播检查或启动录制失败，请检查录播组件；稍后重试', attempted_at=attempted_at)
 
@@ -268,6 +360,8 @@ def request_check(sub_id):
     if sub_id in _checks or now < _manual_due.get(sub_id, 0):
         return {'already_running': True}
     _manual_due[sub_id] = now + 30
+    if sub_id in _active:
+        _active[sub_id]['manual_check'] = True
     live_store.update_monitor(sub_id, next_check_at=db.utc_now())
     return {'queued': True}
 
@@ -290,7 +384,8 @@ async def retry_publish(identity):
     _publishing.add(identity)
     try:
         await asyncio.to_thread(live_recorder.wait_for_previous, record)
-        return await _publish(record, 'interrupted', record['reason'] if record['reason'] in REASONS else 'restart')
+        reason = record['reason'] if record['reason'] in REASONS else 'restart'
+        return await _publish(record, _end_status(reason), reason)
     finally:
         _publishing.discard(identity)
 
@@ -365,8 +460,11 @@ async def _loop():
                 identity = monitor['sub_id']
                 if _stopping or config.MAINTENANCE_ACTIVE or len(_checks) >= MAX_CHECKS:
                     break
+                owner = _active.get(identity)
+                if owner and (owner.get('finalizing') or owner['stop'].is_set()):
+                    continue
                 if monitor['enabled'] and identity not in _checks and monitor['next_check_at'] and monitor['next_check_at'] <= now:
-                    task = asyncio.create_task(check(identity))
+                    task = asyncio.create_task(check(identity, scheduled=True))
                     _checks[identity] = task
                     task.add_done_callback(lambda done, key=identity: checked(done, key))
         await asyncio.sleep(1)
@@ -384,7 +482,7 @@ async def stop():
     global _runner, _stopping
     _stopping = True
     for owner in list(_active.values()):
-        owner['reason'] = 'shutdown'
+        owner['reason'] = owner.get('reason') or 'shutdown'
         owner['stop'].set()
     try:
         if _runner:

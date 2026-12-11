@@ -66,7 +66,7 @@ def stream_url(value):
     return ''
 
 
-def parse_room(payload, quality='best'):
+def parse_room(payload, quality='best', *, status_only=False):
     if not isinstance(payload, dict) or payload.get('status_code', 0) not in (0, '0'):
         raise LiveError('平台未返回有效直播状态，请检查登录态后重试')
     data = payload.get('data') or {}
@@ -84,6 +84,12 @@ def parse_room(payload, quality='best'):
     if status != '2':
         raise LiveError('平台返回未知直播状态，稍后重试')
     owner = room.get('owner') or data.get('user') or {}
+    session_id = str(room.get('id_str') or room.get('id') or '')
+    if not re.fullmatch(r'[0-9]{1,32}', session_id):
+        raise LiveError('直播场次标识缺失，无法核实当前场次')
+    info = {'live': True, 'session_id': session_id, 'owner_id': str(owner.get('sec_uid') or '')}
+    if status_only:
+        return info
     streams = room.get('stream_url') or {}
     sdk = ((streams.get('live_core_sdk_data') or {}).get('pull_data') or {}).get('stream_data', {})
     if isinstance(sdk, str):
@@ -104,14 +110,10 @@ def parse_room(payload, quality='best'):
         for candidate in candidates:
             url = stream_url(candidate)
             if url:
-                session_id = str(room.get('id_str') or room.get('id') or '')
-                if not re.fullmatch(r'[0-9]{1,32}', session_id):
-                    raise LiveError('直播场次标识缺失，暂不开始录制')
-                return {'live': True, 'session_id': session_id, 'stream_url': url, 'quality':sdk_key,
+                return {**info, 'stream_url': url, 'quality':sdk_key,
                         'broadcast_started_at': broadcast_time(room),
                         'title': str(room.get('title') or '抖音直播')[:500],
-                        'nickname': str(owner.get('nickname') or '')[:200],
-                        'owner_id': str(owner.get('sec_uid') or '')}
+                        'nickname': str(owner.get('nickname') or '')[:200]}
     raise LiveError('正在直播，但所选或更低画质没有可用直播流；可改选最高可用或稍后重试')
 
 
@@ -128,7 +130,7 @@ def _read_response(response):
     return bytes(result)
 
 
-def _lookup_http(url, quality='best'):
+def _lookup_http(url, quality='best', *, status_only=False):
     identity = room_url(url).rsplit('/', 1)[-1]
     try:
         with requests.Session() as session:
@@ -154,7 +156,7 @@ def _lookup_http(url, quality='best'):
                 payload = json.loads(raw)
             except (ValueError, UnicodeError):
                 raise _BrowserRequired() from None
-            return parse_room(payload, quality)
+            return parse_room(payload, quality, status_only=status_only)
     except LiveError:
         raise
     except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError):
@@ -162,7 +164,7 @@ def _lookup_http(url, quality='best'):
         raise LiveError('无法读取直播状态，请检查网络、房间链接和本地登录态') from None
 
 
-def _lookup_browser(url, quality):
+def _lookup_browser(url, quality, *, status_only=False):
     """Let the normal room page make its own request using the saved login.
 
     Only the exact requested web_rid can supply state. Recommended rooms,
@@ -211,7 +213,7 @@ def _lookup_browser(url, quality):
                             payload = json.loads(raw)
                         except (ValueError, UnicodeError):
                             continue
-                        return parse_room(payload, quality)
+                        return parse_room(payload, quality, status_only=status_only)
                     page.wait_for_timeout(300)
                 raise LiveError('直播接口返回空内容，网页也未取得有效直播状态；请打开直播间检查是否需要登录或验证')
             finally:
@@ -222,12 +224,14 @@ def _lookup_browser(url, quality):
         raise LiveError('直播网页检查失败；请检查浏览器环境、网络或直播间验证提示') from None
 
 
-def lookup(url, quality='best'):
+def lookup(url, quality='best', *, status_only=False, browser_fallback=True):
     url = room_url(url)
     try:
-        return _lookup_http(url, quality)
+        return _lookup_http(url, quality, status_only=status_only)
     except _BrowserRequired:
-        return _lookup_browser(url, quality)
+        if not browser_fallback:
+            raise LiveError('本次未取得直播状态') from None
+        return _lookup_browser(url, quality, status_only=status_only)
 
 
 def parse_profile(payload, identity):

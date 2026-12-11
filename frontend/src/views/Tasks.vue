@@ -495,12 +495,12 @@ onBeforeUnmount(() => {
         <p v-if="task.media_recycled" class="attempt-note">媒体已移入回收站。</p>
         <p v-if="task.parent_task_id" class="attempt-note">第 {{ task.attempt || 2 }} 次尝试 · 原任务 {{ task.parent_task_id }}</p>
         <p v-if="task.activeRecording" class="recording-facts">已录制 <RecordingClock :record="task.activeRecording" :sampled-at="store.activity?.sampledAt"/><span v-if="task.activeRecording.bytes != null"> · {{ liveSize(task.activeRecording.bytes) }}</span></p>
-        <p v-else-if="task.metadata?.live" class="attempt-note">录播 {{liveDuration(task.metadata.live.duration_seconds)}} · {{liveSize(task.metadata.live.bytes)}} · 弹幕 {{task.metadata.live.chat_messages || 0}} 条</p>
+        <p v-else-if="task.metadata?.live" class="attempt-note">录播 {{liveDuration(task.metadata.live.duration_seconds)}} · {{liveSize(task.metadata.live.bytes)}} · 弹幕 {{task.metadata.live.chat_messages || 0}} 条<span v-if="task.finished_at"> · 结束于 <time :datetime="task.finished_at">{{formatTime(task.finished_at)}}</time></span></p>
         <p v-else-if="task.status === 'interrupted'" class="interrupted-note">程序退出时下载尚未结束。可创建新任务重试，不会自动续传。</p>
         <p v-if="task.error" class="task-error">{{ task.error }}</p>
-        <ActivityProgress v-if="!task.activeRecording" :download="!task.metadata?.live" :progress="task.progress" :status="task.status" :label="`${task.script_name}进度`">
+        <ActivityProgress v-if="!task.metadata?.live" download :progress="task.progress" :status="task.status" :label="`${task.script_name}进度`">
           <template v-if="task.status === 'success'" #message-suffix>
-            <span class="completion-time"> · <time v-if="task.finished_at" :datetime="task.finished_at" :title="task.metadata?.live ? '录制结束时间' : '下载完成时间'">{{ formatTime(task.finished_at) }}</time><span v-else>完成时间未记录</span></span>
+            <span class="completion-time"> · <time v-if="task.finished_at" :datetime="task.finished_at" title="下载完成时间">{{ formatTime(task.finished_at) }}</time><span v-else>完成时间未记录</span></span>
           </template>
         </ActivityProgress>
         <div v-if="task.activeRecording" class="task-actions">

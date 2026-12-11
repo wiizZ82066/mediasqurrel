@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { useRoute } from 'vue-router'
 import LiveStatus from '../components/LiveStatus.vue'
@@ -42,10 +42,6 @@ function openPanel(id, kind, toggle = true) {
 }
 const shownPanel = (id, kind) => detailPanel.value?.id === id && detailPanel.value.kind === kind
 const visitedPanel = (id, kind) => detailPanel.value?.id === id && detailPanel.value.visited.includes(kind)
-watch(() => route.query.live, value => {
-  const id = Number(value)
-  if (Number.isSafeInteger(id) && id > 0) openPanel(id, 'live', false)
-}, { immediate: true })
 import SubscriptionFilterPanel from '../components/SubscriptionFilterPanel.vue'
 import { parseDownloadTags, downloadFilterLabel } from '../subscription-filter.js'
 import { scanCoverageNotice, scanStatusText, scanBadge } from '../subscription-scan.js'
@@ -67,6 +63,12 @@ const shownSubs=computed(()=>store.subs.filter(sub=>{
   const query=listQuery.value.trim().toLowerCase()
   return (!query || [sub.nickname,sub.blogger_id,sub.homepage].some(value=>String(value || '').toLowerCase().includes(query))) && (!listPlatform.value || sub.platform===listPlatform.value) && (!listState.value || (listState.value==='enabled'?!!sub.enabled:listState.value==='paused'?!sub.enabled:['error','failed','interrupted'].includes(sub.last_status) || sub.scan?.status==='failed'))
 }))
+watch(() => !loading.value && shownSubs.value.find(sub => sub.id === Number(route.query.live) && sub.platform === 'douyin')?.id, async id => {
+  if (!id) return
+  openPanel(id, 'live', false)
+  await nextTick()
+  if (shownPanel(id, 'live')) document.getElementById('live-' + id)?.closest('.sub-card')?.scrollIntoView({block:'start'})
+}, { immediate: true })
 const filterSummary=computed(()=>[listQuery.value.trim()?'搜索：'+listQuery.value.trim():'',platformName[listPlatform.value],{enabled:'已启用',paused:'已暂停',error:'上次出错'}[listState.value]].filter(Boolean).join(' · ') || '全部订阅')
 watch(addOpen,open=>{
   if(!open){stopSearch();searchOpen.value=false;clearTimeout(blurTimer);return}
@@ -117,8 +119,25 @@ async function scanNow(sub) {
   }
 }
 function time(value){if(!value)return '尚未扫描';const date=new Date(value);return Number.isNaN(date.getTime())?value:new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short',hour12:false}).format(date)}
-onMounted(()=>{refreshLive();liveTimer=setInterval(refreshLive,5000);const content=document.querySelector('.content');if(content)content.scrollTop=0;refresh();api.subBatch().then(batch=>{if(!disposed)store.subBatch=newerBatch(store.subBatch,batch)}).catch(()=>{})})
-onBeforeUnmount(()=>{disposed=true;clearInterval(liveTimer);stopSearch();clearTimeout(blurTimer)})
+function refreshVisibleLive() { if (!document.hidden) refreshLive() }
+onMounted(() => {
+  refreshVisibleLive()
+  liveTimer = setInterval(refreshVisibleLive, 5000)
+  document.addEventListener('visibilitychange', refreshVisibleLive)
+  const content = document.querySelector('.content')
+  if (content) content.scrollTop = 0
+  refresh()
+  api.subBatch().then(batch => { if (!disposed) store.subBatch = newerBatch(store.subBatch, batch) }).catch(() => {})
+})
+onBeforeUnmount(() => {
+  disposed = true
+  if (liveTimer != null) {
+    clearInterval(liveTimer)
+    document.removeEventListener('visibilitychange', refreshVisibleLive)
+  }
+  stopSearch()
+  clearTimeout(blurTimer)
+})
 </script>
 <template>
   <div class="subscriptions-view"><h1 class="page-title">博主订阅</h1>

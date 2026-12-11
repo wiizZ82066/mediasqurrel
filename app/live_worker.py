@@ -42,7 +42,8 @@ def error_code(line):
         ('disk_full', ('no space left', 'disk full')),
         ('unsupported_codec', ('unsupported codec', 'codec not currently supported')),
         ('invalid_media', ('invalid data found', 'could not find codec parameters')),
-        ('network', ('timed out', 'connection reset', 'connection refused', 'error number -10054', 'i/o error')),
+        ('network', ('timed out', 'connection reset', 'connection refused', 'stream ends prematurely',
+                     'error number -10054', 'i/o error')),
     ):
         if any(needle in text for needle in needles):
             return code
@@ -67,7 +68,7 @@ def _optional_http_limits(ffmpeg):
 
 
 def command(options):
-    args = [options['ffmpeg'], '-hide_banner', '-loglevel', 'error', '-n', '-rw_timeout', '20000000']
+    args = [options['ffmpeg'], '-hide_banner', '-loglevel', 'error', '-n', '-rw_timeout', '30000000']
     if options.get('realtime'):
         args += ['-re']  # Internal synthetic-file test, never an API parameter.
     if options['url'].startswith(('https://', 'http://')):
@@ -88,7 +89,7 @@ def main():
     journal = None
     chat_thread = None
     error_reader = None
-    diagnostic = ['']
+    diagnostic = ['', 0.0]
     last_progress = [time.monotonic(), 0]
     stop = threading.Event()
     reason = ['source_end']
@@ -127,8 +128,8 @@ def main():
         def errors():
             for fragment in iter(lambda: proc.stderr.readline(8192), b''):
                 code = error_code(fragment.decode('utf-8', errors='replace'))
-                if code and not diagnostic[0]:
-                    diagnostic[0] = code
+                if code and diagnostic[0] not in ('disk_full', 'unsupported_codec'):
+                    diagnostic[:] = [code, last_progress[1]]
         error_reader = threading.Thread(target=errors, daemon=True)
         error_reader.start()
         if options.get('room_url'):
@@ -152,6 +153,9 @@ def main():
                     seconds = values.get('out_time_us', 0) / 1000000
                     if seconds > last_progress[1]:
                         last_progress[:] = [time.monotonic(), seconds]
+                        if (value == 'continue' and diagnostic[0] in ('http_server', 'network', 'http_missing')
+                                and seconds - diagnostic[1] > 10):
+                            diagnostic[0] = ''  # The stream recovered and delivered new video.
                     if journal:
                         journal.video_progress(values.get('out_time_us', 0) / 1000000)
                     emit({'seconds': values.get('out_time_us', 0) / 1000000,

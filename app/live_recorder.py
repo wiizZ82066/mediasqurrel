@@ -74,6 +74,8 @@ def record_stream(record, url, stop, *, min_free=MIN_FREE, realtime=False, chat=
         reader.start()
         sent = False
         deadline = None
+        checkpoint = (0, 0.0)
+        next_checkpoint = 0.0
         while worker.poll() is None:
             if stop.wait(1) and not sent:
                 sent = True
@@ -81,11 +83,17 @@ def record_stream(record, url, stop, *, min_free=MIN_FREE, realtime=False, chat=
                 worker.stdin.close()  # EOF also covers parent process crash.
             if sent:
                 time.sleep(.2)
-            live_store.update_record(record['id'], bytes=int(latest['bytes']), duration_seconds=float(latest['seconds']))
+            now = time.monotonic()
+            received = (int(latest['bytes']), float(latest['seconds']))
+            if received != checkpoint and now >= next_checkpoint:
+                live_store.update_record(record['id'], bytes=received[0], duration_seconds=received[1])
+                checkpoint, next_checkpoint = received, now + 5
             if deadline and time.monotonic() > deadline:
                 # The worker owns FFmpeg; don't kill the worker and orphan its child.
                 raise RuntimeError('录制进程仍在收尾，请等待完成')
         reader.join(timeout=3)
+        if (latest['bytes'], latest['seconds']) != checkpoint:
+            live_store.update_record(record['id'], bytes=int(latest['bytes']), duration_seconds=float(latest['seconds']))
         result.update(bytes=int(latest['bytes']), seconds=float(latest['seconds']))
         return result
     finally:

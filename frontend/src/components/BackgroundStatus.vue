@@ -25,7 +25,14 @@ async function refresh() {
       failed.value = false
     }
   } catch {
-    if (!stopped && !document.hidden) { store.activity = null; failed.value = true }
+    if (!stopped && !document.hidden) {
+      failed.value = true
+      const last = store.activity
+      if (last && !last.stale) {
+        store.activity = { ...last, stale:true,
+          recordings:(last.recordings || []).map(record => ({...record, status:'stale'})) }
+      }
+    }
   } finally {
     clearTimeout(timeout)
     controller = null
@@ -57,7 +64,7 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="background-status" aria-label="后台状态" :title="'后台状态 · ' + text">
-    <span class="dot" :class="{ uncertain: !store.activity }"></span><span>{{ text }}</span>
+    <span class="dot" :class="{ uncertain: failed || !store.activity }"></span><span>{{ text }}</span>
   </div>
 </template>
 <style scoped>

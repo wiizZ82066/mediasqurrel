@@ -3,6 +3,9 @@ from . import db, live_recorder, task_manager
 from .task_store import TaskStore
 
 LABELS = {'completed': '下播后结束', 'stopped': '已手动停止', 'interrupted': '录制中断'}
+END_LABELS = {'network': '录制连接中断', 'disconnect': '录制连接提前结束',
+              'end_unconfirmed': '下播状态待确认', 'next_session': '上一场直播已结束',
+              'shutdown': '程序退出', 'disk_full': '存储空间不足', 'restart': '程序退出后恢复'}
 CHAT_LABELS = {'captured': '采集已结束', 'captured_with_gaps': '存在采集缺口',
                'pending': '连接未完成', 'unavailable': '采集不可用', 'interrupted': '采集中断',
                'write_failed': '写入失败', 'connected': '采集中'}
@@ -30,7 +33,9 @@ async def sync_record(record):
             UNION SELECT r.id,r.previous_id FROM live_recordings r JOIN chain c ON r.id=c.previous_id
         ) SELECT COUNT(*) FROM chain''', (record['id'],)).fetchone()[0]
     state = 'success' if record['entry_id'] and record['status'] != 'interrupted' else 'interrupted'
-    label = LABELS[record['status']]
+    label = END_LABELS.get(record['reason'], LABELS[record['status']])
+    if record['status'] == 'interrupted' and not record['entry_id'] and record['reason'] in ('offline', 'next_session'):
+        label = '本场已结束 · 视频未入库'
     output = None
     if record['output_rel']:
         output = str(live_recorder.folder_for(record))
@@ -66,6 +71,7 @@ async def reconcile():
                 WHERE r.status IN ('completed','stopped','interrupted') AND r.id>?
                 AND (t.id IS NULL OR json_extract(t.metadata_json,'$.live.status') IS NOT r.status
                      OR json_extract(t.metadata_json,'$.live.entry_id') IS NOT r.entry_id
+                     OR json_extract(t.metadata_json,'$.live.reason') IS NOT r.reason
                      OR json_extract(t.metadata_json,'$.live.merged_into') IS NOT r.merged_into
                      OR json_extract(t.metadata_json,'$.live.is_collection') IS NOT r.is_collection
                      OR json_extract(t.metadata_json,'$.live.bytes') IS NOT r.bytes
