@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import config, db, scheduling, settings, settings_api, watcher
+from app import config, settings, settings_api, watcher
 from app.security import LocalOnlyMiddleware
 
 

@@ -12,7 +12,7 @@ import time
 
 from . import config, db
 from .archive import atomic_write_text
-from .redaction import redact_text, redact_value
+from .redaction import redact_text
 from .windows_runtime import console_python
 
 _LOCK = threading.RLock()

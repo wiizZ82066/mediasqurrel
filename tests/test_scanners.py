@@ -1,7 +1,6 @@
 """Controlled response parsing and cancellation; no browser or network starts."""
 import asyncio
 import threading
-import time
 import unittest
 from unittest.mock import patch
 

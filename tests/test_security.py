@@ -1,8 +1,6 @@
-import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient

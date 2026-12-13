@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import config, script_registry, task_manager
+from app import config, script_registry
 from app.main import app
 
 

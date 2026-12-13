@@ -31,7 +31,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='media-squirrel-catalog-') as temporary:
         os.environ['MS_APP_DATA_DIR'] = temporary
         os.environ['MS_LIBRARY_DIR'] = str(source)
-        from app import catalog, config, db, library_service, thumbs
+        from app import catalog, db, library_service, thumbs
         db.migrate()
         root = catalog.register_root(source)
         report = {'method': 'isolated SQLite and application image cache; OS disk cache not flushed',

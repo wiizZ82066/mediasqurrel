@@ -10,7 +10,6 @@
 import argparse
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import threading

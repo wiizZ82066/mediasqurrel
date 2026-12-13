@@ -1,9 +1,8 @@
-import asyncio
 import json
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch
 from app import config, db, live_api, live_douyin, live_scheduling, live_service, live_store, scheduling, watcher
 
 

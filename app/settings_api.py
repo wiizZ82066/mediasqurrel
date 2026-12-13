@@ -1,7 +1,6 @@
 """Local preferences, explicit diagnostics and reviewed maintenance actions."""
 import asyncio
 import json
-import os
 from pathlib import Path
 import secrets
 import threading
@@ -10,7 +9,7 @@ import uuid
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 
-from . import catalog, config, db, library_service, maintenance, scheduling, settings, task_manager, watcher
+from . import config, db, library_service, maintenance, scheduling, settings, task_manager, watcher
 from .archive import atomic_write_text
 from . import media_jobs, path_transition, live_service
 from .redaction import redact_value, redact_text

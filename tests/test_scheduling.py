@@ -1,7 +1,6 @@
 """Calendar and persistent scheduling tests; no platform/network calls."""
 import asyncio
 import datetime as dt
-import json
 from pathlib import Path
 import tempfile
 import unittest

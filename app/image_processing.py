@@ -10,5 +10,7 @@ if not any(os.environ.get(name) for name in
 import cv2
 import numpy as np
 
+__all__ = ('cv2', 'np')
+
 if not os.environ.get('OPENCV_FOR_THREADS_NUM') and cv2.getNumThreads() > 2:
     cv2.setNumThreads(2)

@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from . import catalog, config, db, maintenance
+from . import config, db, maintenance
 from .archive import atomic_write_text
 
 

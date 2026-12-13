@@ -7,8 +7,8 @@ from ..redaction import redact_text
 from ..content_text import weibo_post_text, html_to_text
 from ..subscription_filters import extract_tags, normalize_rule
 from ..weibo_policy import skip_reason
-from ..weibo_client import (BrowserSession, MOBILE_UA, WeiboAccessError, checked_payload,
-                            checked_uid, clean_text)
+from ..weibo_client import (BrowserSession, WeiboAccessError, checked_payload,
+                            checked_uid)
 from .common import Collector, ScanCancelled, published_at, run_sync_scan
 
 _ACCESS_RESTRICTIONS = {'login_required', 'platform_limited', 'rate_limited'}

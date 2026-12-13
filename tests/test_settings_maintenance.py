@@ -1,5 +1,4 @@
 """Path activation rehearsals use only synthetic, isolated data directories."""
-import asyncio
 import contextlib
 import json
 import os

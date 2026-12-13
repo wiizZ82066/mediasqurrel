@@ -5,7 +5,6 @@
 """
 import asyncio
 from collections import OrderedDict
-import datetime as _dt
 import os
 import sqlite3
 from pathlib import Path

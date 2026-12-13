@@ -7,7 +7,6 @@ import json
 import math
 import mimetypes
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
