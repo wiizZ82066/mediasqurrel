@@ -339,6 +339,29 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history[0]["trigger"], "interval")
         self.assertEqual(len(watcher.list_scans(self.sub["id"], limit=1, offset=1)), 1)
 
+    def test_scan_history_pages_before_reading_snapshots_even_with_tied_timestamps(self):
+        # Two authors and reverse IDs catch accidental ordering by the per-author index.
+        with db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO subscription_scans(id,sub_id,platform,blogger_id,trigger,status,"
+                "started_at,snapshot_json) VALUES(?,?,'weibo','sample','manual','success',?,?)",
+                [(str(1000 - i), 1 + i % 2, f"2026-01-01T00:00:{i // 2:02}Z",
+                  json.dumps({"coverage": {"items": i}})) for i in range(100)],
+            )
+            reads = []
+
+            def read_snapshot(value, start, length):
+                reads.append(1)
+                return value[start - 1:start - 1 + length]
+
+            conn.create_function("substr", 3, read_snapshot)
+            with patch.object(db, "connect", return_value=conn):
+                page = storage.list_scans(limit=3, offset=60)
+                self.assertEqual([r["coverage"]["items"] for r in page], [39, 38, 37])
+                self.assertLessEqual(len(reads), 3)
+                filtered = storage.list_scans(1, limit=3, offset=1)
+                self.assertEqual([r["coverage"]["items"] for r in filtered], [96, 94, 92])
+
     async def test_scan_errors_are_redacted_in_live_and_persistent_records(self):
         sensitive = "fixture" + "-private-value"
         with patch.dict(watcher.SCANNERS, weibo=AsyncMock(side_effect=RuntimeError("Cookie: " + sensitive))):

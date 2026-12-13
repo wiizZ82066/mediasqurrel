@@ -423,11 +423,15 @@ def list_scans(sub_id=None, *, limit=50, offset=0):
     limit, offset = min(200, max(1, int(limit))), max(0, int(offset))
     clause = " WHERE sub_id=?" if sub_id is not None else ""
     values = (sub_id,) if sub_id is not None else ()
+    # Page on the narrow sub/started index. Projecting snapshots before LIMIT
+    # reads the entire history on a global request, including skipped pages.
+    order = " ORDER BY started_at DESC,rowid DESC"
     with db.connect() as conn:
         rows = conn.execute(
             "SELECT id,sub_id,platform,blogger_id,trigger,status,started_at,finished_at,"
-            "items_count,new_count,baseline,error,substr(snapshot_json,1,16385) AS snapshot_json FROM subscription_scans" + clause +
-            " ORDER BY started_at DESC,rowid DESC LIMIT ? OFFSET ?", (*values, limit, offset),
+            "items_count,new_count,baseline,error,substr(snapshot_json,1,16385) AS snapshot_json "
+            "FROM subscription_scans WHERE rowid IN (SELECT rowid FROM subscription_scans" + clause +
+            order + " LIMIT ? OFFSET ?)" + order, (*values, limit, offset),
         ).fetchall()
     result = []
     for row in rows:
