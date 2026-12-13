@@ -211,6 +211,37 @@ class TaskRuntimeTests(StoreFixture, unittest.IsolatedAsyncioTestCase):
         if tm._jobs:
             await asyncio.wait_for(asyncio.gather(*list(tm._jobs.values())), timeout=8)
 
+    async def test_removal_during_archive_stays_deleted_and_releases_queue_slot(self):
+        started, resume = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        archive = self.store.archive
+
+        def pause_archive(identity):
+            loop.call_soon_threadsafe(started.set)
+            if not resume.wait(8):
+                raise TimeoutError("archive barrier was not released")
+            archive(identity)
+
+        with patch.object(tm.config, 'MAX_CONCURRENT_TASKS', 1), \
+                patch.object(tm.script_registry, 'build_command', return_value=[sys.executable, '-c', "print('ok')"]), \
+                patch.object(self.store, 'archive', side_effect=pause_archive):
+            first = await tm.create('weibo', {'url': 'https://weibo.com/first'})
+            second = await tm.create('weibo', {'url': 'https://weibo.com/second'})
+            try:
+                await asyncio.wait_for(started.wait(), 8)
+                self.assertTrue(await tm.delete_record(first['id']))
+                self.assertIsNone(tm.get_task(first['id']))
+            finally:
+                resume.set()
+            await self.wait_jobs()  # The completed job releases the only queue slot.
+            await self.wait_jobs()  # The queued job runs after its predecessor's callback.
+        self.assertIsNone(tm.get_task(first['id']))
+        self.assertEqual(tm.get_task(second['id'])['status'], 'success')
+        self.assertEqual([t['id'] for t in tm.list_tasks()], [second['id']])
+        self.assertTrue(await tm.restore_record(first['id']))
+        self.assertEqual(tm.get_task(first['id'])['status'], 'success')
+        self.assertIn('ok', [r['text'] for r in tm.read_logs(first['id'])['items']])
+
     async def test_real_child_progress_history_retry_and_no_full_log_updates(self):
         command = [sys.executable, '-u', '-c', "print('MS_PROGRESS_IGNORED'); print('Cookie: hidden'); raise SystemExit(1)"]
         with patch.object(tm.script_registry, 'build_command', return_value=command), \

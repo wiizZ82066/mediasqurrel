@@ -317,7 +317,16 @@ function onLogScroll(id, event) {
 }
 
 const unsubscribe = onTaskEvent((event) => {
-  if (event.type === 'task_update') {
+  if (event.type === 'task_deleted' || event.type === 'task_restored') {
+    if (busy[event.task_id]) return  // The initiating tab refreshes after the HTTP response.
+    rememberList()
+    const leaving = (event.type === 'task_deleted') !== (scope.value === 'deleted')
+    if (leaving) {
+      closeLogs(event.task_id)
+      tasks.value = tasks.value.filter(item => item.id !== event.task_id)
+    }
+    refreshAfterRemoval()
+  } else if (event.type === 'task_update') {
     if (scope.value === 'deleted') return
     if (loading.value) {
       liveUpdates.set(event.task.id, mergeTaskSummary(liveUpdates.get(event.task.id), event.task))

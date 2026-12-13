@@ -332,9 +332,9 @@ async def api_retry_task(task_id: str):
 
 
 @app.delete("/api/tasks/{task_id}")
-def api_delete_task(task_id: str):
+async def api_delete_task(task_id: str):
     try:
-        return {"ok": task_manager.delete_record(task_id)}
+        return {"ok": await task_manager.delete_record(task_id)}
     except ValueError as error:
         raise HTTPException(400, str(error))
 
@@ -351,8 +351,8 @@ def api_delete_task_logs(task_id: str):
 
 
 @app.post("/api/tasks/{task_id}/restore")
-def api_restore_task(task_id: str):
-    return {"ok": task_manager.restore_record(task_id)}
+async def api_restore_task(task_id: str):
+    return {"ok": await task_manager.restore_record(task_id)}
 
 
 # ---------------------------------------------------------------- WebSocket

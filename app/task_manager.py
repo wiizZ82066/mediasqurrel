@@ -119,6 +119,10 @@ def _remember(task):
     TASKS[task['id']] = task
     if task['id'] not in TASK_ORDER:
         TASK_ORDER.insert(0, task['id'])
+    _trim_history()
+
+
+def _trim_history():
     terminal = [tid for tid in TASK_ORDER if TASKS[tid]['status'] in TERMINAL]
     for tid in terminal[100:]:
         TASKS.pop(tid, None)
@@ -126,6 +130,7 @@ def _remember(task):
 
 
 def _schedule(task_id):
+    task = TASKS[task_id]
     job = asyncio.create_task(_run(task_id))
     _jobs[task_id] = job
     def done(finished):
@@ -134,7 +139,8 @@ def _schedule(task_id):
             error = finished.exception()
             if error:
                 print('[tasks] ' + redact_text(str(error)))
-        if TASKS.get(task_id, {}).get('status') in TERMINAL:
+        # A completed record can be removed while its log archive is still pending.
+        if task['status'] in TERMINAL:
             _pump()
     job.add_done_callback(done)
 
@@ -516,7 +522,8 @@ async def _run(task_id):
                         await result
                 except Exception as error:
                     print('[tasks] 完成回调异常: ' + redact_text(str(error)))
-            await broadcast({'type': 'task_update', 'task': public_task(task)})
+            if TASKS.get(task_id) is task:
+                await broadcast({'type': 'task_update', 'task': public_task(task)})
             if _store and not _storage_error and not _stopping:
                 try:
                     archiving = asyncio.create_task(asyncio.to_thread(_store.archive, task_id))
@@ -526,7 +533,7 @@ async def _run(task_id):
                 except Exception as error:
                     # SQL logs remain authoritative if archiving fails; never delete them.
                     print('[tasks] 日志归档延后（原日志保留在数据库）: ' + redact_text(str(error)))
-            _remember(task)
+            _trim_history()
 
 
 async def cancel(task_id):
@@ -609,14 +616,16 @@ def iter_subscription_tasks(batch_size=100):
         yield from (public_task(task) for task in TASKS.values() if task.get('metadata', {}).get('subscription'))
 
 
-def delete_record(task_id):
+async def delete_record(task_id):
     if not _store:
         raise ValueError('任务存储尚未初始化')
-    deleted = _store.delete_record(task_id)
+    # SQLite can wait on another writer. Only the event loop mutates TASKS and TASK_ORDER.
+    deleted = await asyncio.to_thread(_store.delete_record, task_id)
     if deleted:
         TASKS.pop(task_id, None)
         if task_id in TASK_ORDER:
             TASK_ORDER.remove(task_id)
+        await broadcast({'type': 'task_deleted', 'task_id': task_id})
     return deleted
 
 
@@ -624,14 +633,18 @@ def delete_logs(task_id):
     if not _store:
         raise ValueError('任务存储尚未初始化')
     _store.delete_logs(task_id)
-    if task_id in TASKS:
-        TASKS[task_id]['logs'] = []
+    task = TASKS.get(task_id)
+    if task:
+        task['logs'] = []
 
 
-def restore_record(task_id):
+async def restore_record(task_id):
     if not _store:
         raise ValueError('任务存储尚未初始化')
-    return _store.restore_record(task_id)
+    restored = await asyncio.to_thread(_store.restore_record, task_id)
+    if restored:
+        await broadcast({'type': 'task_restored', 'task_id': task_id})
+    return restored
 
 
 async def shutdown():

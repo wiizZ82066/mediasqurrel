@@ -11,9 +11,14 @@ const text = computed(() => {
   return labels.filter(([key]) => store.activity[key] > 0)
     .map(([key, label]) => label + '：' + store.activity[key]).join(' · ') || '空闲'
 })
-let controller, timer, unsubscribe, stopped = false
+let controller, timer, unsubscribe, stopped = false, pending = false
 async function refresh() {
-  if (controller || stopped || document.hidden) return
+  if (stopped || document.hidden) return
+  if (controller) {
+    pending = true
+    return
+  }
+  pending = false
   clearTimeout(timer)
   const request = new AbortController()
   controller = request
@@ -38,7 +43,7 @@ async function refresh() {
     controller = null
     if (!stopped && !document.hidden) {
       const busy = labels.some(([key]) => store.activity?.[key] > 0)
-      timer = setTimeout(refresh, busy || failed.value ? 3000 : 10000)
+      timer = setTimeout(refresh, pending ? 150 : busy || failed.value ? 3000 : 10000)
     }
   }
 }
@@ -51,7 +56,12 @@ onMounted(() => {
   refresh()
   document.addEventListener('visibilitychange', visibility)
   unsubscribe = onTaskEvent(event => {
-    if (['reconnect','activity_changed'].includes(event.type)) refresh()
+    if (event.type === 'task_update' && !pending) {
+      pending = true
+      if (controller) return
+      clearTimeout(timer)
+      timer = setTimeout(refresh, 150)
+    } else if (['reconnect','activity_changed'].includes(event.type)) refresh()
   })
 })
 onBeforeUnmount(() => {

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { store, connectWS, refreshTasks, dismissToast } from './store.js'
+import { store, connectWS, dismissToast } from './store.js'
 import AppIcon from './components/AppIcon.vue'
 import StartupScreen from './components/StartupScreen.vue'
 import BackgroundStatus from './components/BackgroundStatus.vue'
@@ -14,7 +14,12 @@ const navItems = [
   { to: '/library', label: '媒体库', icon: 'library' },
   { to: '/subs', label: '订阅', icon: 'subs' },
 ]
-const activeTasks = computed(() => store.tasks.filter(t => ['queued', 'running'].includes(t.status)).length + (store.activity?.recording || 0))
+const activeTasks = computed(() => {
+  const counts = store.activity
+  if (!counts) return store.tasks.filter(t => ['queued', 'running'].includes(t.status)).length
+  if (counts.stale) return 0
+  return (counts.queued || 0) + (counts.running || 0) + (counts.recording || 0)
+})
 const showTop = ref(false)
 const contentEl = ref(null)
 const ready = ref(false), bootCompleted = ref(0), bootError = ref(''), bootStage = ref('正在连接本地服务')
@@ -38,7 +43,7 @@ async function bootstrap() {
 }
 async function openPage() {
   ready.value = true
-  connectWS(); refreshTasks()
+  connectWS()
   await nextTick()
   contentEl.value?.addEventListener('scroll', onContentScroll, { passive: true })
 }

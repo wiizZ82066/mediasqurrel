@@ -168,7 +168,15 @@ function updateTask(summary) {
   if (task.value.status !== 'success') cancelPreview()
   else if (becameSuccess) resumePreview()
 }
+function clearTrackedTask() {
+  ++trackedRevision
+  task.value = saved.task = null
+  cancelPreview()
+  entry.value = null
+  previewError.value = ''
+}
 const unsubscribe = onTaskEvent(msg => {
+  if (msg.type === 'task_deleted' && msg.task_id === task.value?.id) clearTrackedTask()
   if (msg.type === 'task_update') updateTask(msg.task)
   if (msg.type === 'library_cover' && entry.value?.id === msg.entry.id) Object.assign(entry.value, msg.entry)
   if (msg.type === 'task_progress' && msg.task_id === task.value?.id && ['queued','running'].includes(task.value.status)) {
@@ -180,7 +188,13 @@ const unsubscribe = onTaskEvent(msg => {
 async function refreshTrackedTask() {
   if (!task.value?.id) return
   const id = task.value.id; const revision = trackedRevision
-  try { const summary = await api.task(id); if (!disposed && task.value?.id === id && revision === trackedRevision) updateTask(summary) } catch { /* Task page remains available. */ }
+  const current = () => !disposed && task.value?.id === id && revision === trackedRevision
+  try {
+    const summary = await api.task(id)
+    if (current()) updateTask(summary)
+  } catch (failure) {
+    if (current() && failure.status === 404) clearTrackedTask()
+  }
 }
 const coverUrl = computed(() => entry.value?.cover ? '/api/thumb?' + new URLSearchParams({ p: `${entry.value.rel_dir}/${entry.value.cover}`, root_id:entry.value.root_id, w:720 }) : '')
 function openLibrary() { if (entry.value?.id) router.push({ path:'/library', query:{ entry_id:entry.value.id } }) }

@@ -9,7 +9,7 @@ import { mediaProfile, mediaUrl, itemLocation, segmentTime } from '../src/viewer
 import { createRecordingPlayback } from '../src/recording-playback.js'
 import { resumeGalleryIndex, trackVideoPosition } from '../src/playback.js'
 import { api as accountApi } from '../src/api.js'
-import { store as accountStore, loginAccount, readAccountStatus, dismissToast } from '../src/store.js'
+import { store as accountStore, loginAccount, readAccountStatus, dismissToast, refreshTasks, removeTaskSummary } from '../src/store.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
@@ -1001,6 +1001,60 @@ test('task content time distinguishes publication, broadcast and recording from 
   const live={...task,metadata:{live:{}},started_at:'2026-10-20T12:00:00Z'}
   assert.deepEqual(taskContentTime(live),{label:'录制开始',value:live.started_at})
   assert.deepEqual(taskContentTime({...live,broadcast_started_at:'2026-10-20T11:00:00Z'}),{label:'开播',value:'2026-10-20T11:00:00Z'})
+})
+
+test('a late refresh cannot put a deleted download back into the summary or preview', async t => {
+  const first = deferred()
+  const original = accountApi.tasks
+  const saved = accountStore.tasks
+  const preview = accountStore.downloadState.task
+  t.after(() => {
+    accountApi.tasks = original
+    accountStore.tasks = saved
+    accountStore.downloadState.task = preview
+  })
+  const task = { id: 'removed', status: 'success' }
+  accountStore.tasks = [task]
+  accountStore.downloadState.task = task
+  accountApi.tasks = () => first.promise
+  const request = refreshTasks()
+  removeTaskSummary(task.id)
+  first.resolve([task, { id: 'keep', status: 'success' }])
+  await request
+  assert.deepEqual(accountStore.tasks.map(item => item.id), ['keep'])
+  assert.equal(accountStore.downloadState.task, null)
+  accountApi.tasks = async () => [task]
+  await refreshTasks()
+  assert.equal(accountStore.tasks[0].id, task.id)
+})
+
+test('the task badge follows the full queue instead of the most recent page', t => {
+  const { store, state } = setupComponent('App', t)
+  store.tasks = [{ id: 'one', status: 'running' }]
+  assert.equal(state.activeTasks.value, 1)
+  store.activity = { running: 2, queued: 60, recording: 1, scanning: 4 }
+  assert.equal(state.activeTasks.value, 63)
+  store.activity.stale = true
+  assert.equal(state.activeTasks.value, 0)
+})
+
+test('another tab deleting or restoring a task refreshes history and discards delayed pages', async t => {
+  const { state, api, event } = setupComponent('Tasks', t)
+  const item = { id: 'other-tab', status: 'success' }
+  const stale = deferred()
+  state.tasks.value = [item]
+  api.taskPage = () => stale.promise
+  const page = state.loadPage()
+  api.taskPage = async () => ({ items: [], total: 0 })
+  event({ type: 'task_deleted', task_id: item.id })
+  stale.resolve({ items: [item], total: 1 })
+  await page
+  assert.deepEqual(state.tasks.value, [])
+  assert.equal(state.total.value, 0)
+  api.taskPage = async () => ({ items: [item], total: 1 })
+  event({ type: 'task_restored', task_id: item.id })
+  await vue.nextTick()
+  assert.equal(state.tasks.value[0].id, item.id)
 })
 
 test('new downloads appear at the top of tasks without pulling readers away from history', async t => {

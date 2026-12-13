@@ -67,7 +67,7 @@ export async function loginAccount(platform) {
 let ws = null
 let reconnectTimer = null
 let taskRevision = 0
-let refreshSequence = 0
+let pendingRefresh = null
 const taskRevisions = new Map()
 const taskListeners = new Set()
 
@@ -100,8 +100,10 @@ export function upsertTaskSummary(task) {
 }
 
 export function removeTaskSummary(id) {
+  pendingRefresh?.add(id)
   store.tasks = store.tasks.filter((task) => task.id !== id)
   taskRevisions.delete(id)
+  if (store.downloadState.task?.id === id) store.downloadState.task = null
 }
 
 const terminalEvents = new Map()
@@ -144,6 +146,8 @@ export function connectWS() {
     try { msg = JSON.parse(ev.data) } catch { return }
     if (msg.type === 'library_updated' || msg.type === 'library_indexed') {
       store.libraryRevision++
+    } else if (msg.type === 'task_deleted') {
+      removeTaskSummary(msg.task_id)
     } else if (msg.type === 'task_update') {
       upsertTaskSummary(msg.task)
       if (!msg.task.metadata?.live && ['success', 'failed', 'interrupted'].includes(msg.task.status) && terminalEvents.get(msg.task.id) !== msg.task.status) {
@@ -175,11 +179,14 @@ export function connectWS() {
 }
 
 export async function refreshTasks() {
-  const sequence = ++refreshSequence
+  // Track deletions only for the lifetime of this request. A newer refresh supersedes it.
+  const removed = new Set()
+  pendingRefresh = removed
   const before = taskRevision
   try {
-    const tasks = await api.tasks()
-    if (sequence !== refreshSequence) return
+    const result = await api.tasks()
+    if (pendingRefresh !== removed) return
+    const tasks = result.filter(task => !removed.has(task.id))
     const live = new Map(store.tasks.map((task) => [task.id, task]))
     const incoming = new Set(tasks.map((task) => task.id))
     const merged = tasks.map(({ logs, ...task }) =>
@@ -192,7 +199,10 @@ export async function refreshTasks() {
     }
     store.tasks = merged.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
     trimTaskSummaries()
-  } catch { /* 静默 */ }
+  } catch { /* Keep the current summaries when the service is unavailable. */ }
+  finally {
+    if (pendingRefresh === removed) pendingRefresh = null
+  }
 }
 
 function applyScan(sub, scan) {
