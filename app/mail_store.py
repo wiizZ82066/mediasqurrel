@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import datetime as dt
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -9,8 +10,10 @@ import sqlite3
 import time
 
 from . import config, db, mail_media, mail_recording
+from .archive import atomic_write_text
 
 LIMIT = 32 * 1024**2  # Multipart ceiling and fallback when SMTP does not advertise SIZE.
+RESEND_DELAY = 120
 _ADDRESS = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}@(?:qq|foxmail)\.com', re.I)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS preferences(
@@ -39,19 +42,73 @@ def connect():
         connection.close()
 
 
-def initialize():
+def _receipt_path():
+    return Path(config.DATA_DIR) / 'mail-accepted.json'
+
+
+def defer_receipt(key, ordinal):
+    """The sole worker cannot send another envelope until this receipt is committed."""
+    receipt = (key, ordinal)
+    try:
+        atomic_write_text(_receipt_path(), json.dumps(receipt))
+    except OSError:
+        pass  # Keep the in-memory receipt even when the whole drive is unwritable.
+    return receipt
+
+
+def _reschedule(c, key):
+    now = time.time()
+    # Persist the envelope number, so a restart cannot grant another automatic resend.
+    c.execute("""UPDATE delivery SET
+        state=CASE WHEN resend_for=done+1 THEN 'failed' ELSE 'queued' END,
+        reason=CASE WHEN resend_for=done+1 THEN '补发后仍未收到服务器回复，已停止重试。'
+                    ELSE '发送连接中断，将自动补发一次。' END,
+        resend_for=done+1,due=?,updated=?
+        WHERE id=? AND state IN ('sending','uncertain')""", (now + RESEND_DELAY, now, key))
+
+
+def reschedule(key):
+    with connect() as c:
+        _reschedule(c, key)
+
+
+def initialize(receipt=None):
+    path = _receipt_path()
+    if receipt is None:
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+            if (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                    and type(value[1]) is int and 0 < value[1] < 2**31):
+                receipt = value
+        except (FileNotFoundError, ValueError, RecursionError):
+            pass
     with connect() as c:
         c.executescript(_SCHEMA)
         c.execute('BEGIN IMMEDIATE')
-        if c.execute('PRAGMA user_version').fetchone()[0] == 0:
+        version = c.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0:
             c.execute("ALTER TABLE preferences ADD COLUMN recording_since TEXT NOT NULL DEFAULT ''")
             c.execute("ALTER TABLE delivery ADD COLUMN recording_body TEXT")
             # An existing download subscription can predate this feature by months.
             c.execute('UPDATE preferences SET recording_since=? WHERE id=1', (utc_now(),))
-            c.execute('PRAGMA user_version=1')
-        # A disconnect after DATA has no safe automatic retry.
-        c.execute("UPDATE delivery SET state='uncertain', reason='发送结果未能保存，请先核对收件箱。' WHERE state='sending'")
+        if version < 2:
+            c.execute('ALTER TABLE delivery ADD COLUMN resend_for INTEGER NOT NULL DEFAULT 0')
+            c.execute('PRAGMA user_version=2')
+        if receipt:
+            key, ordinal = receipt
+            now = time.time()
+            c.execute("""UPDATE delivery SET done=?,attempts=0,reason='',due=?,updated=?,
+                state=CASE WHEN total=? THEN 'sent' ELSE 'queued' END
+                WHERE id=? AND state='sending' AND done=? AND total>=?""",
+                      (ordinal, now, now, ordinal, key, ordinal - 1, ordinal))
+        for row in c.execute("SELECT id FROM delivery WHERE state IN ('sending','uncertain')").fetchall():
+            _reschedule(c, row['id'])
         c.execute("UPDATE delivery SET state='queued' WHERE state='preparing'")
+    if receipt:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass  # Replaying a committed ordinal is a no-op.
 
 
 def seal(code):
@@ -77,7 +134,7 @@ def preferences(c):
 def public():
     with connect() as c:
         p = preferences(c)
-        recent = [dict(r) for r in c.execute('''SELECT id,sample,state,done,total,reason,updated,caption,
+        recent = [dict(r) for r in c.execute('''SELECT id,sample,state,done,total,reason,updated,due,caption,
             recording_body IS NOT NULL AS recording FROM delivery
             ORDER BY updated DESC LIMIT 8''')]
         active = c.execute("SELECT count(*) FROM delivery WHERE state IN ('queued','preparing','sending')").fetchone()[0]
@@ -211,13 +268,11 @@ def update(key, **values):
         c.execute('UPDATE delivery SET ' + ','.join(f'{k}=?' for k in values) + ' WHERE id=?', (*values.values(), key))
 
 
-def retry(key, confirm):
+def retry(key):
     with connect() as c:
         c.execute('BEGIN IMMEDIATE')
         row = c.execute('SELECT state,sample FROM delivery WHERE id=?', (key,)).fetchone()
-        if not row or row['state'] not in ('failed','uncertain') or (not row['sample'] and not preferences(c)['enabled']):
+        if not row or row['state'] != 'failed' or (not row['sample'] and not preferences(c)['enabled']):
             raise ValueError('这次投递当前不可重试。')
-        if row['state'] == 'uncertain' and confirm is not True:
-            raise ValueError('请先确认收件箱没有收到这一封，再重试。')
         c.execute("UPDATE delivery SET state='queued',due=?,updated=?,attempts=0,reason='' WHERE id=?",
                   (time.time(), time.time(), key))

@@ -4,9 +4,9 @@ import { api } from '../api.js'
 
 const settings = ref(null), example = ref(null), busy = ref(''), error = ref(''), notice = ref('')
 const fields = reactive({ sender: '', recipient: '', code: '', enabled: false })
-const confirming = ref(''), expanded = ref(false)
+const expanded = ref(false)
 const labels = { queued: '等待发送', preparing: '正在准备邮件', sending: '正在发送', sent: 'QQ 邮箱已接收',
-  failed: '发送失败', uncertain: '需要核对收件箱', cancelled: '已取消' }
+  failed: '发送失败', cancelled: '已取消' }
 let timer, alive = true
 const changed = computed(() => settings.value && (fields.sender.trim() !== settings.value.sender ||
   fields.recipient.trim() !== settings.value.recipient || fields.enabled !== settings.value.enabled || !!fields.code))
@@ -57,10 +57,9 @@ async function test() {
   })
 }
 async function retry(row) {
-  if (row.state === 'uncertain' && confirming.value !== row.id) { confirming.value = row.id; return }
   await action('retry', async () => {
-    await api.retryMail(row.id, confirming.value === row.id)
-    confirming.value = ''; apply(await api.mailSettings())
+    await api.retryMail(row.id)
+    apply(await api.mailSettings())
   })
 }
 function date(seconds) { return new Date(seconds * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }
@@ -105,8 +104,10 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer); fields.code = ''; do
             <div><strong>{{ row.recording ? '录播完成' : row.sample ? '测试作品' : '下载作品' }} · {{ labels[row.state] }}</strong>
               <p v-if="row.caption">{{ row.caption }}</p>
               <small>{{ date(row.updated) }}<template v-if="row.total"> · {{ row.done }}/{{ row.total }} 封</template></small>
-              <p v-if="row.reason">{{ row.reason }}</p></div>
-            <button v-if="['failed','uncertain'].includes(row.state)" type="button" class="btn btn-ghost btn-sm" :disabled="!!busy" @click="retry(row)">{{ confirming === row.id ? '确认未收到，重试' : '重试' }}</button>
+              <p v-if="row.reason">{{ row.reason }}</p>
+              <small v-if="row.state === 'queued' && row.due > row.updated">自动重试时间 {{ date(row.due) }}</small>
+            </div>
+            <button v-if="row.state === 'failed'" type="button" class="btn btn-ghost btn-sm" :disabled="!!busy" @click="retry(row)">重试</button>
           </div>
         </div>
       </div>

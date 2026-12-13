@@ -59,9 +59,9 @@ async def send_sample(body: dict):
 
 
 @router.post('/deliveries/{key}/retry')
-async def retry(key: str, body: dict):
+async def retry(key: str):
     try:
-        await asyncio.to_thread(mail_store.retry, key, body.get('confirmed'))
+        await asyncio.to_thread(mail_store.retry, key)
         mail_delivery.notify()
         return private({'id': key}, 202)
     except ValueError as error:

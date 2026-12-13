@@ -105,10 +105,10 @@ class MailDeliveryTests(unittest.TestCase):
             ready = asyncio.Event()
             loop = asyncio.get_running_loop()
 
-            def initialize_once_unlocked():
+            def initialize_once_unlocked(receipt):
                 if startup.call_count == 1:
                     raise sqlite3.OperationalError('locked')
-                initialize()
+                initialize(receipt)
                 loop.call_soon_threadsafe(ready.set)
 
             with patch.object(store, 'initialize', side_effect=initialize_once_unlocked) as startup:
@@ -131,7 +131,7 @@ class MailDeliveryTests(unittest.TestCase):
             update, claim = store.update, store.claim
 
             def unavailable(key, **values):
-                if values.get('state') in ('sent', 'uncertain'):
+                if values.get('state') == 'sent':
                     loop.call_soon_threadsafe(delivery.notify)
                     raise sqlite3.OperationalError('locked')
                 update(key, **values)
@@ -149,7 +149,8 @@ class MailDeliveryTests(unittest.TestCase):
                     await delivery.stop()
 
         asyncio.run(run())
-        self.assertEqual(store.public()['recent'][0]['state'], 'uncertain')
+        self.assertEqual(store.public()['recent'][0]['state'], 'sent')
+        self.assertFalse(store._receipt_path().exists())
         self.assertIsNone(store.claim()[0])
         self.assertEqual(self.client.sendmail.call_count, 1)
         self.save()
@@ -254,7 +255,7 @@ class MailDeliveryTests(unittest.TestCase):
             store.capture_recordings()
             with store.connect() as c:
                 self.assertEqual(store.preferences(c)['recording_since'], '2025-02-01T00:00:00.000Z')
-                self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0], 1)
+                self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0], 2)
             self.assertTrue(store.public()['has_code'])
             self.assertEqual({r['id'] for r in store.public()['recent']}, {'existing', 'live-after'})
             self.save('newtarget@qq.com')
@@ -262,20 +263,18 @@ class MailDeliveryTests(unittest.TestCase):
             self.assertIsNone(store.claim()[0])
             self.assertTrue(all(r['state'] == 'cancelled' for r in store.public()['recent']))
 
-    def test_recording_uncertain_delivery_reuses_message_id_and_needs_no_media_disk(self):
+    def test_recording_resend_reuses_message_id_and_needs_no_media_disk(self):
         self.create_recording('retry', self.index_recording())
         store.capture_recordings('retry')
         with patch.object(db, 'connect', side_effect=OSError('removable media offline')):
             self.client.sendmail.side_effect = smtplib.SMTPServerDisconnected()
             result = self.deliver_next()
-            self.assertEqual(result['state'], 'uncertain')
+            self.assertEqual(result['state'], 'queued')
             store.initialize()
             self.assertIsNone(store.claim()[0])
-            with self.assertRaises(ValueError):
-                store.retry(result['id'], False)
-            store.retry(result['id'], True)
             self.client.sendmail.side_effect = None
-            self.assertEqual(self.deliver_next()['state'], 'sent')
+            with patch.object(store.time, 'time', return_value=result['due'] + 1):
+                self.assertEqual(self.deliver_next()['state'], 'sent')
         ids = [BytesParser(policy=policy.default).parsebytes(call.args[2])['Message-ID']
                for call in self.client.sendmail.call_args_list]
         self.assertEqual(ids, [ids[0], ids[0]])
@@ -324,16 +323,96 @@ class MailDeliveryTests(unittest.TestCase):
             store.save('new@qq.com', 'target@qq.com', '', True)
         self.assertNotIn('sealed', store.public())
 
-    def test_uncertain_response_is_not_retried_until_confirmed(self):
+    def test_worker_resends_after_a_lost_response_without_user_input(self):
+        store.capture(self.task)
+        self.client.sendmail.side_effect = [smtplib.SMTPServerDisconnected(), {}]
+
+        async def run():
+            with patch.object(store, 'RESEND_DELAY', .05):
+                await delivery.start()
+                try:
+                    async with asyncio.timeout(8):
+                        while (await asyncio.to_thread(store.public))['recent'][0]['state'] != 'sent':
+                            await asyncio.sleep(.02)
+                finally:
+                    await delivery.stop()
+
+        asyncio.run(run())
+        self.assertEqual(self.client.sendmail.call_count, 2)
+
+    def test_cleanup_failure_cannot_requeue_a_delivered_envelope(self):
+        store.capture(self.task)
+        original = delivery._messages
+
+        def failing_cleanup(*args):
+            yield from original(*args)
+            raise OSError('temporary directory busy')
+
+        with patch.object(delivery, '_messages', failing_cleanup):
+            self.assertEqual(self.deliver_next()['state'], 'sent')
+        store.initialize()
+        self.assertIsNone(store.claim()[0])
+        self.assertEqual(self.client.sendmail.call_count, 1)
+
+    def test_lost_response_automatically_resends_only_once_even_across_restarts(self):
         self.client.sendmail.side_effect = smtplib.SMTPServerDisconnected()
         store.capture(self.task)
         result = self.deliver_next()
-        self.assertEqual(result['state'], 'uncertain')
+        self.assertEqual(result['state'], 'queued')
+        self.assertEqual(result['due'] - result['updated'], store.RESEND_DELAY)
+        store.initialize()
+        self.assertIsNone(store.claim()[0])
         with self.assertRaises(ValueError):
-            store.retry(result['id'], False)
-        store.retry(result['id'], True)
+            store.retry(result['id'])
+        with patch.object(store.time, 'time', return_value=result['due'] + 1):
+            self.assertEqual(self.deliver_next()['state'], 'failed')
+        store.initialize()
+        self.assertIsNone(store.claim()[0])
+        self.assertEqual(self.client.sendmail.call_count, 2)
+        store.retry(result['id'])
         self.client.sendmail.side_effect = None
         self.assertEqual(self.deliver_next()['state'], 'sent')
+
+    def test_legacy_missing_reply_is_repaired_but_changing_recipient_cancels_the_resend(self):
+        store.capture(self.task)
+        store.update(self.task['id'], state='uncertain')
+        store.initialize()
+        row = store.public()['recent'][0]
+        self.assertEqual(row['state'], 'queued')
+        self.save('another@qq.com')
+        with patch.object(store.time, 'time', return_value=row['due'] + 1):
+            self.assertIsNone(store.claim()[0])
+
+    def test_restart_replays_a_confirmed_receipt_before_claiming_any_more_work(self):
+        store.capture(self.task)
+        update = store.update
+
+        def locked(key, **values):
+            if values.get('state') == 'sent':
+                raise sqlite3.OperationalError('busy')
+            update(key, **values)
+
+        with patch.object(store, 'update', side_effect=locked):
+            self.deliver_next()
+        self.assertTrue(store._receipt_path().exists())
+        self.assertNotIn('@', store._receipt_path().read_text(encoding='utf-8'))
+        store.initialize()
+        store.initialize()
+        row = store.public()['recent'][0]
+        self.assertEqual((row['state'], row['done']), ('sent', 1))
+        self.assertIsNone(store.claim()[0])
+        self.assertEqual(self.client.sendmail.call_count, 1)
+        self.assertFalse(store._receipt_path().exists())
+
+    def test_buffered_receipt_works_even_when_the_disk_cannot_write_a_file(self):
+        store.capture(self.task)
+        key = self.task['id']
+        store.update(key, state='sending', total=2)
+        with patch.object(store, 'atomic_write_text', side_effect=OSError('full')):
+            receipt = store.defer_receipt(key, 1)
+        store.initialize(receipt)
+        job, _ = store.claim()
+        self.assertEqual((job['id'], job['done'], job['total']), (key, 1, 2))
 
     def test_partial_delivery_resumes_at_first_unaccepted_envelope(self):
         # A multipart delivery already planned by a previous version must resume unchanged.
@@ -351,7 +430,7 @@ class MailDeliveryTests(unittest.TestCase):
         with store.connect() as connection:
             # Once the first envelope succeeds its previous failures no longer count.
             self.assertEqual(connection.execute('SELECT attempts FROM delivery').fetchone()[0], 1)
-        store.retry(result['id'], False)
+        store.retry(result['id'])
         self.client.sendmail.side_effect = None
         self.assertEqual(self.deliver_next()['done'], 2)
         envelopes = [BytesParser(policy=policy.default).parsebytes(call.args[2]) for call in self.client.sendmail.call_args_list]
@@ -491,7 +570,7 @@ class MailDeliveryTests(unittest.TestCase):
         job, _ = store.claim()
         store.update(job['id'], state='sending')
         store.initialize()
-        self.assertEqual(store.public()['recent'][0]['state'], 'uncertain')
+        self.assertEqual(store.public()['recent'][0]['state'], 'queued')
         path = Path(config.CACHE_DIR)/'large.jpg'
         original = os.urandom(1000000)
         path.write_bytes(original)

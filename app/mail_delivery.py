@@ -73,10 +73,10 @@ def open_smtp(p):
         raise
 
 
-def failure(job, reason, *, retryable=False, uncertain=False):
+def failure(job, reason, *, retryable=False):
     attempts = job['attempts'] + 1
-    retry = retryable and attempts < 6 and not uncertain
-    mail_store.update(job['id'], state='uncertain' if uncertain else 'queued' if retry else 'failed',
+    retry = retryable and attempts < 6
+    mail_store.update(job['id'], state='queued' if retry else 'failed',
                       reason=reason, attempts=attempts, due=time.time() + min(3600, 60 * 2 ** min(attempts - 1, 6)))
 
 
@@ -128,6 +128,7 @@ def _wire_limit(client, single_weibo):
 
 def deliver(job, preferences):
     key, client, handed_off = job['id'], None, False
+    accepted = None
     wire_bytes = 0
     try:
         work = None
@@ -178,9 +179,16 @@ def deliver(job, preferences):
                 if refused:
                     raise smtplib.SMTPRecipientsRefused(refused)
                 del data
-                mail_store.update(key, state='sent' if ordinal == total else 'preparing', done=ordinal, attempts=0, reason='')
-                job['attempts'] = 0
                 handed_off = False
+                accepted = (key, ordinal)
+                try:
+                    mail_store.update(key, state='sent' if ordinal == total else 'preparing', done=ordinal, attempts=0, reason='')
+                except (OSError, sqlite3.Error):
+                    # SMTP accepted the message. Only retry the local receipt, never this envelope.
+                    return mail_store.defer_receipt(key, ordinal)
+                job['attempts'] = 0
+                if ordinal < total:
+                    accepted = None
     except mail_weibo.PreparationStopped:
         mail_store.update(key, state='queued', due=time.time())
     except smtplib.SMTPAuthenticationError:
@@ -200,9 +208,14 @@ def deliver(job, preferences):
         else:
             failure(job, f'QQ 邮箱拒绝了本次投递（SMTP {error.smtp_code}）。请检查发件限制与邮箱容量。',
                     retryable=400 <= error.smtp_code < 500)
-    except (ConnectionError, TimeoutError, smtplib.SMTPServerDisconnected, OSError, sqlite3.Error):
-        failure(job, '投递时连接中断，请先检查收件箱是否已收到这一封。' if handed_off else
-                '暂时无法读取作品或连接 QQ 邮箱，稍后会重新尝试。', retryable=True, uncertain=handed_off)
+    except (OSError, sqlite3.Error):
+        if accepted:
+            # A scratch-file cleanup error after SMTP success must not requeue the mail.
+            return accepted
+        if handed_off:
+            mail_store.reschedule(key)
+        else:
+            failure(job, '暂时无法读取作品或连接 QQ 邮箱，稍后会重新尝试。', retryable=True)
     except HTTPException:
         failure(job, '作品文件暂不可读取，请确认媒体盘和作品位置。', retryable=True)
     except ValueError as error:
@@ -212,10 +225,16 @@ def deliver(job, preferences):
             reason = '作品清单或邮箱配置无法使用，请检查后重试。'
         failure(job, reason)
     except Exception:
-        failure(job, '邮件投递未完成，请核对收件箱后重试。', uncertain=handed_off)
+        if handed_off:
+            mail_store.reschedule(key)
+        else:
+            failure(job, '邮件投递未完成，请稍后重试。')
     finally:
         if client:
-            client.close()
+            try:
+                client.close()
+            except OSError:
+                pass  # Closing a dead connection cannot invalidate a server receipt.
 
 
 def notify():
@@ -239,9 +258,9 @@ def recording_saved(identity):
         notify()
 
 
-async def _open_queue():
+async def _open_queue(receipt=None):
     global _enabled
-    await asyncio.to_thread(mail_store.initialize)
+    await asyncio.to_thread(mail_store.initialize, receipt)
     _enabled = (await asyncio.to_thread(mail_store.public))['enabled']
     _recover.set()
 
@@ -260,6 +279,7 @@ async def _capture_pending():
 
 async def loop(ready):
     global _working
+    receipt = None
     while not _closing.is_set():
         if config.MAINTENANCE_ACTIVE:
             await asyncio.sleep(.5)
@@ -267,18 +287,18 @@ async def loop(ready):
         _working = True
         _wake.clear()
         try:
-            if not ready:
-                await _open_queue()
+            if not ready or receipt:
+                await _open_queue(receipt)
+                receipt = None
                 ready = True
             await _capture_pending()
             job, value = await asyncio.to_thread(mail_store.claim)
             if job:
-                await asyncio.to_thread(deliver, job, value)
+                receipt = await asyncio.to_thread(deliver, job, value)
                 continue
             timeout = value
         except (OSError, sqlite3.Error):
-            # Only this worker owns claims. Reconcile unfinished writes before
-            # claiming again: preparation is safe to resume, sending is uncertain.
+            # Repair the last local receipt before claiming another message.
             ready = False
             timeout = 60
         finally:
