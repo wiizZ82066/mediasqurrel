@@ -468,7 +468,7 @@ onBeforeUnmount(() => {
   <div class="view-root task-view">
     <h1 class="page-title">任务与历史</h1>
     <div class="card task-filters">
-      <label class="search-field">搜索任务<input v-model="query" class="input" type="search" placeholder="任务 ID、平台或链接" /></label>
+      <label class="search-field">搜索任务<input v-model="query" class="input" type="search" placeholder="博主、标题、平台、链接或任务 ID" /></label>
       <label>状态<select v-model="status" class="select"><option value="">全部状态</option><option v-for="(label, value) in statusText" :key="value" :value="value">{{ label }}</option></select></label>
       <label>记录范围<select v-model="scope" class="select"><option value="current">任务记录</option><option value="segments">含录播分段</option><option value="deleted">已删除</option></select></label>
       <button class="btn btn-ghost" :disabled="loading" @click="loadPage({ target: '', reset: true })">刷新列表</button>

@@ -37,6 +37,31 @@ class TaskAuthorTests(unittest.TestCase):
         entry = catalog.list_entries(root_id=root['id'])['items'][0]
         return folder, root, entry
 
+    def test_search_includes_card_details_before_counting_and_paging(self):
+        _, root, entry = self.fixture_entry()
+        store = TaskStore()
+        base = dict(script_id='weibo', script_name='微博下载器', script_icon='', status='success',
+                    created_at='2026-10-09T00:00:00Z', params={}, progress={})
+        for i in range(3):
+            store.save(dict(base, id=f'sub{i}', metadata={'subscription': dict(
+                sub_id=1, platform='weibo', blogger_id='123', item_id='post', claim_token='internal_key')}))
+        store.delete_record('sub1')
+        store.save(dict(base, id='linked', metadata={}))
+        store.save(dict(base, id='missing', metadata={'subscription': dict(
+            sub_id=1, platform='weibo', blogger_id='456', author='另一位', title='100%_Done')}))
+        with db.connect() as conn:
+            conn.execute('INSERT INTO task_media VALUES (?,?,?)', ('linked', entry['id'], root['id']))
+        first = store.list_page(q='内容标题 🎉', limit=1)
+        self.assertEqual(first['total'], 2)
+        second = store.list_page(q='内容标题 🎉', limit=1, cursor=first['next_cursor'])
+        self.assertEqual([p['items'][0]['id'] for p in (first, second)], ['sub2', 'sub0'])
+        self.assertEqual(store.list_page(q='完整博主名字 🐿️')['total'], 2)
+        self.assertEqual(store.list_page(q='内容标题', scope='deleted')['items'][0]['id'], 'sub1')
+        self.assertEqual(store.list_page(q='已索引的内容')['items'][0]['id'], 'linked')
+        self.assertEqual(store.list_page(q='%_done')['items'][0]['id'], 'missing')
+        for term in ('100x_done', 'internal_key', 'auth_key'):
+            self.assertEqual(store.list_page(q=term)['total'], 0)
+
     def test_subscription_batch_is_one_read_and_keeps_full_names_without_signed_avatar_urls(self):
         name = '完整博主名字🐿️' * 35
         with db.connect() as connection:

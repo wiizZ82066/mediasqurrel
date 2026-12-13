@@ -7,6 +7,39 @@ from . import author_profiles, config, db
 from .redaction import redact_text
 
 
+_CARD_LINKS = """
+    LEFT JOIN task_media tm ON tm.task_id=r.id
+    LEFT JOIN media_entries e ON e.id=COALESCE(tm.entry_id,r.entry_id)
+    LEFT JOIN live_recordings l ON l.id=r.live_id
+    LEFT JOIN subscriptions s ON s.id=r.sub_id AND s.platform=r.platform AND s.blogger_id=r.blogger_id
+    LEFT JOIN subscriptions ls ON ls.id=l.sub_id AND ls.platform='douyin'
+    LEFT JOIN subscription_items i ON i.platform=r.platform AND i.blogger_id=r.blogger_id AND i.item_id=r.item_id
+"""
+
+
+def search_ids(connection):
+    """Match display fields, never arbitrary metadata, signed avatars or log text."""
+    fields = ['r.id', 'r.script_id', 'r.script_name', 'r.params_json',
+              "json_extract(r.params_json,'$.title')", "json_extract(r.progress_json,'$.author')"]
+    fields.extend(f"json_extract(r.metadata_json,'$.{path}')" for path in (
+        'subscription.author', 'subscription.title', 'content.author', 'content.title', 'live.author'))
+    links = ''
+    # A standalone task database has snapshots but no library or subscription tables.
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_recordings'").fetchone():
+        links = _CARD_LINKS
+        fields.extend(('s.nickname', 'ls.nickname', 'i.title', 'e.author', 'e.text_preview', 'l.author', 'l.title'))
+    predicates = ' OR '.join(f'instr(lower({field}), needle)>0' for field in fields)
+    return f"""SELECT r.id FROM (
+        SELECT id,script_id,script_name,params_json,progress_json,metadata_json,
+            json_extract(metadata_json,'$.subscription.sub_id') sub_id,
+            json_extract(metadata_json,'$.subscription.platform') platform,
+            json_extract(metadata_json,'$.subscription.blogger_id') blogger_id,
+            json_extract(metadata_json,'$.subscription.item_id') item_id,
+            json_extract(metadata_json,'$.live.id') live_id,
+            json_extract(metadata_json,'$.live.entry_id') entry_id FROM tasks
+        ) r CROSS JOIN (SELECT lower(?) needle) {links} WHERE {predicates}"""
+
+
 def _name(value):
     return redact_text(value.strip()) if isinstance(value, str) else ''
 
@@ -22,7 +55,7 @@ def enrich(tasks):
             blogger_id=sub.get('blogger_id'), item_id=sub.get('item_id'),
             live_id=live.get('id'), entry_id=live.get('entry_id')))
     with db.connect() as connection:
-        rows = connection.execute("""
+        rows = connection.execute(f"""
             WITH refs AS (
               SELECT json_extract(value,'$.id') id, json_extract(value,'$.sub_id') sub_id,
                 json_extract(value,'$.platform') platform, json_extract(value,'$.blogger_id') blogger_id,
@@ -34,12 +67,7 @@ def enrich(tasks):
                 l.broadcast_started_at, l.started_at recording_started_at,
                 s.nickname, s.blogger_id, s.id sub_id, s.avatar_source,
                 ls.id live_sub_id, ls.blogger_id live_blogger_id, ls.avatar_source live_avatar_source, i.title item_title
-            FROM refs r LEFT JOIN task_media tm ON tm.task_id=r.id
-            LEFT JOIN media_entries e ON e.id=COALESCE(tm.entry_id,r.entry_id)
-            LEFT JOIN live_recordings l ON l.id=r.live_id
-            LEFT JOIN subscriptions s ON s.id=r.sub_id AND s.platform=r.platform AND s.blogger_id=r.blogger_id
-            LEFT JOIN subscriptions ls ON ls.id=l.sub_id AND ls.platform='douyin'
-            LEFT JOIN subscription_items i ON i.platform=r.platform AND i.blogger_id=r.blogger_id AND i.item_id=r.item_id
+            FROM refs r {_CARD_LINKS}
             """, (json.dumps(references),)).fetchall()
         details = {row['id']: row for row in rows}
         roots = None

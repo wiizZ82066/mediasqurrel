@@ -136,22 +136,28 @@ class TaskStore:
         if status:
             clauses.append("status=?")
             args.append(status)
-        if q:
-            clauses.append("(script_name LIKE ? ESCAPE '\\' OR params_json LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')")
-            escaped = str(q).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            args.extend(["%" + escaped + "%"] * 3)
-        count_where, count_args = " AND ".join(clauses), list(args)
+        position = None
         if cursor:
             try:
-                created, task_id = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-                if not isinstance(created, str) or not isinstance(task_id, str):
+                values = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+                if not isinstance(values, list) or len(values) != 2 or not all(isinstance(v, str) for v in values):
                     raise ValueError()
-            except Exception as error:
+                position = values
+            except (ValueError, TypeError, RecursionError) as error:
                 raise ValueError("无效的任务分页游标") from error
-            clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
-            args.extend([created, created, task_id])
-        with self._lock, self._db() as conn:
-            total = conn.execute("SELECT COUNT(*) FROM tasks WHERE " + count_where, count_args).fetchone()[0]
+        # A single SQLite read snapshot keeps the count and page consistent without
+        # holding the in-memory log writer lock during a history search.
+        with self._db() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            if q:
+                from .task_authors import search_ids
+                clauses.append(f"id IN ({search_ids(conn)})")
+                args.append(str(q))
+            total = conn.execute("SELECT COUNT(*) FROM tasks WHERE " + " AND ".join(clauses), args).fetchone()[0]
+            if position:
+                clauses.append("(created_at,id) < (?,?)")
+                args.extend(position)
             rows = conn.execute("SELECT * FROM tasks WHERE " + " AND ".join(clauses) +
                                 " ORDER BY created_at DESC,id DESC LIMIT ?", [*args, limit + 1]).fetchall()
         items = [self._decode(row) for row in rows[:limit]]

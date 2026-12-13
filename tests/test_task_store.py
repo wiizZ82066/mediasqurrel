@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -41,6 +42,14 @@ class StoreFixture:
 class TaskStoreTests(StoreFixture, unittest.TestCase):
     def setUp(self):
         self.setup_store()
+
+    def test_cursor_rejects_strings_objects_and_noncanonical_base64(self):
+        for value in ('ab', {'a': 1, 'b': 2}, ['time', 2], ['time']):
+            cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, '分页游标'):
+                self.store.list_page(cursor=cursor)
+        with self.assertRaisesRegex(ValueError, '分页游标'):
+            self.store.list_page(cursor='!' + base64.urlsafe_b64encode(b'["time","id"]').decode())
 
     def test_history_continues_beyond_four_pages_and_counts_match_filters(self):
         for index in range(235):
