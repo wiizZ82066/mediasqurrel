@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from app import task_manager as tm
 from app.redaction import redact_text, redact_value
@@ -121,6 +122,31 @@ class TaskStoreTests(StoreFixture, unittest.TestCase):
         self.store.delete_logs('task1')
         self.assertEqual(self.store.read_logs('task1')['items'], [])
         self.assertEqual(media.read_bytes(), b'original')
+
+    def test_share_retries_keep_only_the_author_hint_and_nested_secrets_stay_private(self):
+        query = {'activity_info': json.dumps({'social_author_id': '123', 'social_share_user_id': 'privateuser'}),
+                 'did': 'privatedevice', 'iid': 'privateinstall', 'share_sign': 'privatesignature',
+                 'u_code': 'privatecode', 'share_extra_params': 'privateextra'}
+        source = 'https://www.iesdouyin.com/share/note/987/?' + urlencode(query)
+        item = task()
+        item.update(script_id='douyin', params={'input': source})
+        self.store.save(item)
+        self.store.append(item['id'], 'now', 'stdout', source)
+        self.store.archive(item['id'])
+        saved = self.store.get(item['id'])['params']['input']
+        self.assertNotIn('private', saved)
+        self.assertNotIn('[REDACTED]', saved)
+        self.assertEqual(saved, redact_text(saved))
+        self.assertEqual(urlsplit(saved).path, '/share/note/987/')
+        self.assertEqual(json.loads(parse_qs(urlsplit(saved).query)['activity_info'][0]), {'social_author_id': '123'})
+        self.assertNotIn('private', str(self.store.read_logs(item['id'], diagnostic=True)))
+        for value in ('https://example.test/?token=privatevalue', 'https://private:private@example.test',
+                      quote('https://example.test/?access_key=privatevalue', safe='')):
+            clean = redact_text('https://example.test/?' + urlencode({'next': value, 'keep': 'ok'}))
+            self.assertNotIn('private', clean)
+            self.assertIn('[REDACTED]', clean)
+            self.assertIn('keep=ok', clean)
+            self.assertEqual(clean, redact_text(clean))
 
     def test_redaction_is_applied_before_persistence_and_export(self):
         item = task()
@@ -269,6 +295,23 @@ class TaskRuntimeTests(StoreFixture, unittest.IsolatedAsyncioTestCase):
         for call in broadcast.call_args_list:
             if call.args[0]['type'] == 'task_update':
                 self.assertNotIn('logs', call.args[0]['task'])
+
+    async def test_retry_resolves_the_same_daily_post_without_phone_share_identifiers(self):
+        from douyin_downloader import resolve_douyin_link
+        link = 'https://www.iesdouyin.com/share/video/321/?' + urlencode({
+            'device_id': 'test-device', 'share_sign': 'test-signature',
+            'activity_info': json.dumps({'social_author_id': '456', 'social_share_user_id': 'test-user'}),
+        })
+        saved = task('daily', 'failed')
+        saved.update(script_id='douyin', params={'input': link})
+        self.store.save(saved)
+        with patch.object(tm.script_registry, 'build_command', return_value=[sys.executable, '-c', 'pass']) as command:
+            result = await tm.retry('daily')
+            await self.wait_jobs()
+        retried = command.call_args.args[1]['input']
+        self.assertEqual(resolve_douyin_link(retried), ('https://www.douyin.com/video/321', '456'))
+        self.assertNotIn('test-', retried)
+        self.assertEqual(result['parent_task_id'], 'daily')
 
     async def test_restart_marks_running_interrupted_and_retains_queue(self):
         await tm.shutdown()

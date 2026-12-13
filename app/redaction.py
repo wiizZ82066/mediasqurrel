@@ -1,10 +1,17 @@
 """Redaction shared by stored logs, public errors and diagnostic exports."""
+import json
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+
+from .douyin_content import activity_author, is_douyin_url
 
 REDACTED = "[REDACTED]"
 _SECRET = re.compile(r"cookie|authorization|token|password|passwd|secret|session(?:id)?|api[-_]?key|access[-_]?key|auth[-_]?key|credential|signature", re.I)
 _COOKIE_NAMES = re.compile(r"^(?:SUB|SUBP|SESSDATA|ttwid|sid_guard|uid_tt|uid_tt_ss|sessionid_ss)$", re.I)
+_SHARE_PRIVATE = {
+    "share_sign", "share_track_info", "share_extra_params", "social_share_user_id", "ug_share_id",
+    "did", "iid", "device_id", "install_id", "cdid", "openudid", "u_code", "sec_user_id", "x-bogus", "x-gnarly",
+}
 _URL = re.compile(r"https?://[^\s<>\"']+", re.I)
 _BEARER = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.I)
 # Scan a bounded key only at its boundary, then classify it in Python. Searching
@@ -16,14 +23,40 @@ _HEADER = re.compile(r"(?im)(\b(?:set-cookie|cookie|authorization|proxy-authoriz
 _PATH = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\)[^\r\n\"'<>|]+")
 
 
+def _nested_secret(value):
+    # parse_qsl already decoded one level. Bound further decoding of wrapped links.
+    for _ in range(3):
+        if _BEARER.search(value) or any(_secret_key(m['name']) for m in _KEY.finditer(value)):
+            return True
+        if '://' in value and urlsplit(value).username is not None:
+            return True
+        if '%' not in value:
+            break
+        value = unquote(value)
+    return False
+
+
 def _url(match):
     value = match.group(0)
     try:
         parts = urlsplit(value)
         netloc = parts.netloc.rsplit("@", 1)[-1]
-        query = urlencode([(k, REDACTED if _secret_key(k) else v)
-                           for k, v in parse_qsl(parts.query, keep_blank_values=True)])
-        fragment = _redact_pairs(parts.fragment)
+        douyin = is_douyin_url(value)
+        fields = []
+        for key, item in parse_qsl(parts.query, keep_blank_values=True):
+            # Drop tracking data rather than disabling retries with a masked URL.
+            if douyin and key.lower() in _SHARE_PRIVATE:
+                continue
+            if douyin and key == 'activity_info':
+                author = activity_author(item)
+                if not author:
+                    continue
+                item = json.dumps({'social_author_id': author})
+            elif _secret_key(key) or _nested_secret(item):
+                item = REDACTED
+            fields.append((key, item))
+        query = urlencode(fields).replace("%5BREDACTED%5D", REDACTED)
+        fragment = REDACTED if _nested_secret(parts.fragment) else parts.fragment
         return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
     except ValueError:
         return "[INVALID URL]"
@@ -41,7 +74,7 @@ def redact_text(value: str, *, diagnostic: bool = False) -> str:
 
 
 def _secret_key(key):
-    return _SECRET.search(key) or _COOKIE_NAMES.fullmatch(key)
+    return _SECRET.search(key) or _COOKIE_NAMES.fullmatch(key) or key.lower() in _SHARE_PRIVATE
 
 
 def _redact_pairs(text):

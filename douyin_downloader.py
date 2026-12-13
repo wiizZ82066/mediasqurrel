@@ -32,7 +32,7 @@ import requests
 from app.progress import DownloadProgress, PendingMediaTransfer
 from app import config
 from app.archive import atomic_output, atomic_write_text, begin_entry
-from app.douyin_content import (album_images, content_id, image_motion_sources, image_source_urls, is_album,
+from app.douyin_content import (activity_author, album_images, content_id, image_motion_sources, image_source_urls, is_album,
                                is_douyin_url, media_urls, source_url, video_source_urls)
 from app.platform_errors import PlatformAccessError
 from app.douyin_page import detail_from_scripts
@@ -98,13 +98,8 @@ def _share_author(url):
     """Keep only the author hint; never retain device IDs or share credentials."""
     try:
         query = parse_qs(urlsplit(url).query, max_num_fields=100)
-        text = (query.get('activity_info') or [''])[0]
-        if len(text) > 16384:
-            return ''
-        activity = json.loads(text)
-        author = str(activity.get('social_author_id') or '') if isinstance(activity, dict) else ''
-        return author if re.fullmatch(r'[0-9]{1,30}', author) else ''
-    except (ValueError, TypeError, RecursionError):
+        return activity_author((query.get('activity_info') or [''])[0])
+    except (ValueError, TypeError):
         return ''
 
 

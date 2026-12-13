@@ -1,4 +1,5 @@
 """Small, lossless Douyin post helpers shared by downloads and subscriptions."""
+import json
 import re
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
@@ -13,6 +14,18 @@ def is_douyin_url(value):
                         for domain in ('douyin.com', 'iesdouyin.com')))
     except (TypeError, ValueError):
         return False
+
+
+def activity_author(text):
+    """The only activity_info field needed to fetch a daily post."""
+    if not isinstance(text, str) or len(text) > 16384:
+        return ''
+    try:
+        activity = json.loads(text)
+    except (ValueError, RecursionError):
+        return ''
+    author = str(activity.get('social_author_id') or '') if isinstance(activity, dict) else ''
+    return author if re.fullmatch(r'[0-9]{1,30}', author) else ''
 
 
 def content_id(url):
