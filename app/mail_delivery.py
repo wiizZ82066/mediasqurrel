@@ -128,6 +128,7 @@ def _wire_limit(client, single_weibo):
 
 def deliver(job, preferences):
     key, client, handed_off = job['id'], None, False
+    wire_bytes = 0
     try:
         work = None
         if job.get('recording_body') is None:
@@ -154,7 +155,8 @@ def deliver(job, preferences):
                     return
                 data = message.as_bytes()
                 del message
-                if len(data) > limit:
+                wire_bytes = len(data)
+                if wire_bytes > limit:
                     raise ValueError('邮件编码后超出邮箱容量，尚未投递这一封。')
                 if single_weibo:
                     # Encoding a large post can outlive the idle SMTP connection.
@@ -166,7 +168,7 @@ def deliver(job, preferences):
                         client.close()
                         client = open_smtp(preferences)
                         new_limit = _wire_limit(client, True)
-                        if len(data) > new_limit:
+                        if wire_bytes > new_limit:
                             mail_store.update(key, wire_limit=new_limit)
                             failure(job, '邮箱单封容量已改变，稍后将重新准备附件。', retryable=True)
                             return
@@ -177,6 +179,7 @@ def deliver(job, preferences):
                     raise smtplib.SMTPRecipientsRefused(refused)
                 del data
                 mail_store.update(key, state='sent' if ordinal == total else 'preparing', done=ordinal, attempts=0, reason='')
+                job['attempts'] = 0
                 handed_off = False
     except mail_weibo.PreparationStopped:
         mail_store.update(key, state='queued', due=time.time())
@@ -192,7 +195,7 @@ def deliver(job, preferences):
         if handed_off and single_weibo and size_rejected:
             # The server explicitly declined DATA (or its declared size). A smaller
             # retry is safe here, unlike a disconnect before the final SMTP reply.
-            mail_store.update(key, wire_limit=min(mail_store.LIMIT, len(data) * 3 // 4))
+            mail_store.update(key, wire_limit=min(mail_store.LIMIT, wire_bytes * 3 // 4))
             failure(job, '邮件超过 QQ 邮箱的实际容量，重试时会按更小的容量准备同一条微博。', retryable=True)
         else:
             failure(job, f'QQ 邮箱拒绝了本次投递（SMTP {error.smtp_code}）。请检查发件限制与邮箱容量。',
@@ -236,9 +239,27 @@ def recording_saved(identity):
         notify()
 
 
-async def loop():
-    global _working
+async def _open_queue():
+    global _enabled
+    await asyncio.to_thread(mail_store.initialize)
+    _enabled = (await asyncio.to_thread(mail_store.public))['enabled']
     _recover.set()
+
+
+async def _capture_pending():
+    try:
+        if _recover.is_set() and _enabled:
+            _recover.clear()
+            await asyncio.to_thread(mail_store.recover)
+        while _pending_recordings:
+            await asyncio.to_thread(mail_store.capture_recordings, _pending_recordings.pop())
+    except (OSError, sqlite3.Error):
+        # Existing receipts still work while the removable media drive is offline.
+        _recover.set()
+
+
+async def loop(ready):
+    global _working
     while not _closing.is_set():
         if config.MAINTENANCE_ACTIVE:
             await asyncio.sleep(.5)
@@ -246,20 +267,19 @@ async def loop():
         _working = True
         _wake.clear()
         try:
-            if _recover.is_set() and _enabled:
-                _recover.clear()
-                await asyncio.to_thread(mail_store.recover)
-            while _pending_recordings:
-                await asyncio.to_thread(mail_store.capture_recordings, _pending_recordings.pop())
-        except (OSError, sqlite3.Error):
-            _recover.set()  # Recover the durable archive event even if the removable drive was offline.
-        try:
+            if not ready:
+                await _open_queue()
+                ready = True
+            await _capture_pending()
             job, value = await asyncio.to_thread(mail_store.claim)
             if job:
                 await asyncio.to_thread(deliver, job, value)
                 continue
             timeout = value
         except (OSError, sqlite3.Error):
+            # Only this worker owns claims. Reconcile unfinished writes before
+            # claiming again: preparation is safe to resume, sending is uncertain.
+            ready = False
             timeout = 60
         finally:
             _working = False
@@ -275,18 +295,18 @@ async def loop():
 async def start():
     global _wake, _worker, _enabled
     try:
-        await asyncio.to_thread(mail_store.initialize)
-        _enabled = (await asyncio.to_thread(mail_store.public))['enabled']
+        await _open_queue()
+        ready = True
     except (OSError, sqlite3.Error):
         _enabled = False
-        return  # The local settings endpoint reports the error; downloading still works.
+        ready = False
     try:
         await asyncio.to_thread(mail_media.release_interrupted)
     except (OSError, ValueError):
         pass  # An unavailable cache must not stop downloads or recording.
     _closing.clear()
     _wake = asyncio.Event()
-    _worker = asyncio.create_task(loop())
+    _worker = asyncio.create_task(loop(ready))
 
 
 async def stop():

@@ -50,7 +50,7 @@ def initialize():
             c.execute('UPDATE preferences SET recording_since=? WHERE id=1', (utc_now(),))
             c.execute('PRAGMA user_version=1')
         # A disconnect after DATA has no safe automatic retry.
-        c.execute("UPDATE delivery SET state='uncertain', reason='发送时程序退出，请先核对收件箱。' WHERE state='sending'")
+        c.execute("UPDATE delivery SET state='uncertain', reason='发送结果未能保存，请先核对收件箱。' WHERE state='sending'")
         c.execute("UPDATE delivery SET state='queued' WHERE state='preparing'")
 
 

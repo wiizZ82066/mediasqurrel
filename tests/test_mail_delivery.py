@@ -5,6 +5,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 import smtplib
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -87,7 +88,6 @@ class MailDeliveryTests(unittest.TestCase):
             task_files.output_directory(task)
 
     def test_capture_lock_failure_wakes_worker_and_recovers_once(self):
-        import sqlite3
         async def run():
             wake, recover = asyncio.Event(), asyncio.Event()
             with patch.multiple(delivery, _wake=wake, _recover=recover, _worker=object(), _enabled=True):
@@ -98,6 +98,61 @@ class MailDeliveryTests(unittest.TestCase):
                 store.recover()
                 self.assertEqual(len(store.public()['recent']), 1)
         asyncio.run(run())
+
+    def test_mail_worker_recovers_from_initial_queue_lock_without_restart(self):
+        async def run():
+            initialize = store.initialize
+            ready = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def initialize_once_unlocked():
+                if startup.call_count == 1:
+                    raise sqlite3.OperationalError('locked')
+                initialize()
+                loop.call_soon_threadsafe(ready.set)
+
+            with patch.object(store, 'initialize', side_effect=initialize_once_unlocked) as startup:
+                await delivery.start()
+                try:
+                    self.assertIsNotNone(delivery._worker)
+                    delivery.notify()
+                    await asyncio.wait_for(ready.wait(), 8)
+                finally:
+                    await delivery.stop()
+
+        asyncio.run(run())
+
+    def test_failed_receipt_write_unblocks_settings_without_resending(self):
+        store.capture(self.task)
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            inspected = asyncio.Event()
+            update, claim = store.update, store.claim
+
+            def unavailable(key, **values):
+                if values.get('state') in ('sent', 'uncertain'):
+                    loop.call_soon_threadsafe(delivery.notify)
+                    raise sqlite3.OperationalError('locked')
+                update(key, **values)
+
+            def next_job():
+                if self.client.sendmail.called:
+                    loop.call_soon_threadsafe(inspected.set)
+                return claim()
+
+            with patch.object(store, 'update', side_effect=unavailable), patch.object(store, 'claim', side_effect=next_job):
+                await delivery.start()
+                try:
+                    await asyncio.wait_for(inspected.wait(), 8)
+                finally:
+                    await delivery.stop()
+
+        asyncio.run(run())
+        self.assertEqual(store.public()['recent'][0]['state'], 'uncertain')
+        self.assertIsNone(store.claim()[0])
+        self.assertEqual(self.client.sendmail.call_count, 1)
+        self.save()
 
     def deliver_next(self):
         job, pref = store.claim()
@@ -290,9 +345,12 @@ class MailDeliveryTests(unittest.TestCase):
         self.client.esmtp_features['size'] = '650000'
         self.client.sendmail.side_effect = [{}, smtplib.SMTPDataError(552,b'size')]
         store.capture(self.task)
-        store.update(self.task['id'], total=2, wire_limit=650000)
+        store.update(self.task['id'], total=2, wire_limit=650000, attempts=5)
         result = self.deliver_next()
         self.assertEqual((result['state'], result['done'], result['total']), ('failed',1,2))
+        with store.connect() as connection:
+            # Once the first envelope succeeds its previous failures no longer count.
+            self.assertEqual(connection.execute('SELECT attempts FROM delivery').fetchone()[0], 1)
         store.retry(result['id'], False)
         self.client.sendmail.side_effect = None
         self.assertEqual(self.deliver_next()['done'], 2)
