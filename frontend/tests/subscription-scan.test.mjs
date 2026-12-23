@@ -83,6 +83,32 @@ test('legacy successful records with incomplete coverage are explicitly partial 
   assert.match(scanCoverageText({ complete: false, reason: 'network_unavailable' }), /网络暂时不可用/)
 })
 
+test('only an unmodified Weibo profile click uses the saved session and double clicks open once', async t => {
+  const {state, api, messages} = setupComponent('Subs', t)
+  const sub = {id: 9, platform: 'weibo', blogger_id: '123'}
+  const pending = deferred()
+  const opened = []
+  api.openWeiboProfile = id => { opened.push(id); return pending.promise }
+  const event = {button: 0, preventDefault: () => assert.fail('expected native link')}
+  for (const key of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey', 'defaultPrevented'])
+    await state.openProfile({...event, [key]: true}, sub)
+  await state.openProfile({...event, button: 1}, sub)
+  await state.openProfile(event, {...sub, platform: 'douyin'})
+  assert.deepEqual(opened, [])
+  let prevented = 0
+  const click = {...event, preventDefault: () => prevented++}
+  const first = state.openProfile(click, sub)
+  await state.openProfile(click, sub)
+  assert.equal(prevented, 2)
+  assert.deepEqual(opened, [9])
+  assert.equal(state.profileLink(sub)['aria-busy'], true)
+  assert.equal(state.profileLink(sub).href, 'https://weibo.com/u/123')
+  pending.reject(new Error('请先在设置中登录微博'))
+  await first
+  assert.equal(state.profileLink(sub)['aria-busy'], false)
+  assert.match(messages[0][0], /登录微博/)
+})
+
 test('name badge waits for verified downloads and disappears on a later empty scan', async t => {
   const {state} = setupComponent('Subs', t)
   const sub = {id:1,scan:{scan_id:'first',status:'running',downloaded_count:1}}

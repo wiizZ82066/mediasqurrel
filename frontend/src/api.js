@@ -170,6 +170,7 @@ export const api = {
   douyinAuth: () => req('/api/subs/douyin-auth'),
   weiboAuth: () => req('/api/subs/weibo-auth'),
   loginWeibo: () => req('/api/subs/login-weibo', { method: 'POST' }),
+  openWeiboProfile: id => req(`/api/subs/${id}/open-weibo`, { method: 'POST' }),
   addSub: (body) => req('/api/subs', { method: 'POST', body: JSON.stringify(body) }),
   updateSub: (id, body) => req(`/api/subs/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   removeSub: (id) => req(`/api/subs/${id}`, { method: 'DELETE' }),

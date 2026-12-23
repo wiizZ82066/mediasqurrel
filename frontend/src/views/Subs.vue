@@ -87,6 +87,26 @@ async function add(){adding.value=true;try{const id=parseIdentity(form.blogger_i
 async function toggle(sub){try{await api.updateSub(sub.id,{enabled:sub.enabled?0:1});await refresh()}catch(e){toast(e.message,'error')}}
 async function remove(sub){if(!window.confirm(`删除订阅「${displayName(sub)}」？已下载媒体与任务记录仍会保留。`))return;try{await api.removeSub(sub.id);await refresh();toast('订阅已删除','info')}catch(e){toast(e.message,'error')}}
 function displayName(sub){const nickname=String(sub.nickname || '').trim();return nickname && nickname!==String(sub.blogger_id || '').trim()?nickname:`未命名${platformName[sub.platform] || ''}博主`}
+const openingProfiles = reactive(new Set())
+function profileLink(sub) {
+  const weibo = sub.platform === 'weibo'
+  const hint = weibo ? '独立窗口，Ctrl + 点击可用当前浏览器打开' : '新标签页'
+  return {
+    href: subscriptionHomepage(sub), target: '_blank', rel: 'noopener noreferrer',
+    title: weibo ? hint : undefined, 'aria-label': `打开 ${displayName(sub)} 的主页（${hint}）`,
+    'aria-busy': openingProfiles.has(sub.id),
+  }
+}
+async function openProfile(event, sub) {
+  if (sub.platform !== 'weibo' || event.defaultPrevented || event.button !== 0 ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  if (openingProfiles.has(sub.id)) return
+  openingProfiles.add(sub.id)
+  try { await api.openWeiboProfile(sub.id) }
+  catch (error) { toast(error.message, 'error') }
+  finally { openingProfiles.delete(sub.id) }
+}
 function isScanning(sub){return scanning[sub.id] || sub.scan?.status==='running' || (batchRunning.value && [...(store.subBatch.queued_ids || []),...(store.subBatch.running_ids || [])].includes(sub.id))}
 function statusBadge(sub){return scanBadge(sub,isScanning(sub))}
 function scanState(sub){return scanning[sub.id] && sub.scan?.status!=='running'?{status:'running',progress:{label:'正在准备扫描…',percent:null}}:sub.scan}
@@ -149,7 +169,16 @@ onBeforeUnmount(() => {
     </section>
     <div id="subscription-filters" v-show="filtersOpen" class="list-filters"><input v-model="listQuery" class="input" type="search" aria-label="筛选已有订阅" placeholder="筛选已有订阅：昵称、ID 或主页"><select v-model="listPlatform" class="select" aria-label="筛选订阅平台"><option value="">全部平台</option><option value="weibo">微博</option><option value="douyin">抖音</option></select><select v-model="listState" class="select" aria-label="筛选订阅状态"><option value="">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option><option value="error">上次出错</option></select></div>
     <div v-if="loading" class="card empty"><AppIcon name="subs" :size="60"/><p>正在读取订阅…</p></div><div v-else-if="!shownSubs.length" class="card empty"><AppIcon name="subs" :size="60"/><p>{{ store.subs.length?'没有符合筛选条件的订阅':'还没有订阅博主' }}</p></div>
-    <div v-else class="sub-list"><article v-for="sub in shownSubs" :key="sub.id" class="card sub-card"><div class="sub-head"><a v-if="subscriptionHomepage(sub)" class="author-avatar" :href="subscriptionHomepage(sub)" target="_blank" rel="noopener noreferrer" :aria-label="`打开 ${displayName(sub)} 的主页（新标签页）`"><Avatar :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/></a><Avatar v-else :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/><div class="sub-info"><h2><PlatformLogo :platform="sub.platform" :size="22"/><a v-if="subscriptionHomepage(sub)" class="author-name" :href="subscriptionHomepage(sub)" target="_blank" rel="noopener noreferrer" :aria-label="`打开 ${displayName(sub)} 的主页（新标签页）`">{{ displayName(sub) }}</a><span v-else>{{ displayName(sub) }}</span><button v-if="statusBadge(sub)" class="scan-label" :class="statusBadge(sub).kind" :title="statusBadge(sub).title || '正在扫描此博主的更新'" :aria-expanded="shownPanel(sub.id,'schedule')" :aria-label="`${statusBadge(sub).text}，查看 ${displayName(sub)} 的扫描记录`" @click="openPanel(sub.id,'schedule')"><span aria-hidden="true" class="scan-dot"></span>{{statusBadge(sub).text}}</button><LiveStatus v-if="sub.platform==='douyin'" :monitor="liveMonitors[sub.id]" :stale="!!liveError || !liveLoaded" :expanded="shownPanel(sub.id,'live')" @open="openPanel(sub.id,'live')"/></h2></div><label class="switch"><input type="checkbox" :checked="!!sub.enabled" :aria-label="`启用 ${displayName(sub)} 的自动扫描`" @change="toggle(sub)"><span class="track"><span class="thumb"></span></span></label></div><ActivityProgress v-if="isScanning(sub) && scanState(sub)" :status="scanState(sub).status" :progress="scanState(sub).progress" :label="`${displayName(sub)} 扫描进度`"/><p v-if="shownPanel(sub.id,'schedule') && scanNotice(sub)" class="coverage-notice scan-error" role="status">{{ scanNotice(sub) }}</p><p v-if="sub.last_error" class="error-text scan-error">{{ sub.last_error }}</p><div class="sub-actions">
+    <div v-else class="sub-list"><article v-for="sub in shownSubs" :key="sub.id" class="card sub-card">
+      <div class="sub-head">
+        <a v-if="subscriptionHomepage(sub)" class="author-avatar" v-bind="profileLink(sub)" @click="openProfile($event, sub)">
+          <Avatar :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/>
+        </a>
+        <Avatar v-else :src="sub.avatar_url || sub.avatar" :name="displayName(sub)"/><div class="sub-info"><h2>
+          <PlatformLogo :platform="sub.platform" :size="22"/>
+          <a v-if="subscriptionHomepage(sub)" class="author-name" v-bind="profileLink(sub)" @click="openProfile($event, sub)">{{ displayName(sub) }}</a>
+          <span v-else>{{ displayName(sub) }}</span>
+          <button v-if="statusBadge(sub)" class="scan-label" :class="statusBadge(sub).kind" :title="statusBadge(sub).title || '正在扫描此博主的更新'" :aria-expanded="shownPanel(sub.id,'schedule')" :aria-label="`${statusBadge(sub).text}，查看 ${displayName(sub)} 的扫描记录`" @click="openPanel(sub.id,'schedule')"><span aria-hidden="true" class="scan-dot"></span>{{statusBadge(sub).text}}</button><LiveStatus v-if="sub.platform==='douyin'" :monitor="liveMonitors[sub.id]" :stale="!!liveError || !liveLoaded" :expanded="shownPanel(sub.id,'live')" @open="openPanel(sub.id,'live')"/></h2></div><label class="switch"><input type="checkbox" :checked="!!sub.enabled" :aria-label="`启用 ${displayName(sub)} 的自动扫描`" @change="toggle(sub)"><span class="track"><span class="thumb"></span></span></label></div><ActivityProgress v-if="isScanning(sub) && scanState(sub)" :status="scanState(sub).status" :progress="scanState(sub).progress" :label="`${displayName(sub)} 扫描进度`"/><p v-if="shownPanel(sub.id,'schedule') && scanNotice(sub)" class="coverage-notice scan-error" role="status">{{ scanNotice(sub) }}</p><p v-if="sub.last_error" class="error-text scan-error">{{ sub.last_error }}</p><div class="sub-actions">
         <button class="btn btn-ghost btn-sm" :disabled="isScanning(sub)" @click="scanNow(sub)"><AppIcon name="scan" :size="18"/>{{ isScanning(sub)?'扫描中…':'立即扫描' }}</button>
         <button class="btn btn-ghost btn-sm" :aria-controls="'schedule-'+sub.id" :aria-expanded="shownPanel(sub.id,'schedule')" @click="openPanel(sub.id,'schedule')">计划与记录</button>
         <button class="btn btn-ghost btn-sm" :aria-controls="'tags-'+sub.id" :aria-expanded="shownPanel(sub.id,'tags')" @click="openPanel(sub.id,'tags')">下载标签</button>
@@ -167,6 +196,7 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
+.sub-head a[aria-busy="true"] { cursor: progress; opacity: .65; }
 .sub-actions button[aria-expanded="true"] { background:var(--soft-blue, #edf2ff); color:var(--blue); box-shadow:inset 0 0 0 1px currentColor; }
 .scan-label { display:inline-flex;align-items:center;gap:7px;padding:3px 9px;border:1px solid var(--border);border-radius:20px;font:inherit;font-size:11px;line-height:1.7;cursor:pointer;white-space:nowrap; }.scan-label.scanning { color:#31689e;background:#edf5ff; }.scan-label.new { color:#287447;background:#f1f8f4; }.scan-dot { width:7px;height:7px;border-radius:50%;background:currentColor; }.scan-label:focus-visible { outline:2px solid var(--blue);outline-offset:3px; }
 .scan-details { margin-top:16px;font-size:12px;color:var(--text-2);line-height:1.8; }.sub-info h2 { flex-wrap:wrap; }

@@ -19,7 +19,7 @@ from .redaction import redact_text
 from .runtime import InstanceLock, runtime_identity
 from . import settings
 from . import web_release, web_bundle, runtime
-from . import mail_api, mail_delivery
+from . import mail_api, mail_delivery, weibo_homepage
 from . import settings_api, maintenance, db
 from . import windows_api, subscription_batch, live_service, subscription_standby
 from .live_api import router as live_router
@@ -156,7 +156,9 @@ async def lifespan(_app: FastAPI):
             from .sub_search import stop_searches
             # Each owner receives shutdown even if a different cleanup fails.
             from . import account_status
-            for stop in (web_release.stop, subscription_standby.stop, account_status.stop, settings_api.stop, stop_searches, subscription_batch.stop, live_service.stop, watcher.stop_scheduler, task_manager.shutdown, mail_delivery.stop, library_service.stop):
+            for stop in (web_release.stop, subscription_standby.stop, account_status.stop, settings_api.stop, stop_searches,
+                         weibo_homepage.windows.stop, subscription_batch.stop, live_service.stop, watcher.stop_scheduler,
+                         task_manager.shutdown, mail_delivery.stop, library_service.stop):
                 try:
                     await stop()
                 except Exception as error:
@@ -541,6 +543,27 @@ async def api_login_weibo():
         raise
     except Exception as error:
         raise HTTPException(502, redact_text(str(error))) from error
+
+
+@app.post('/api/subs/{sub_id}/open-weibo')
+async def api_open_weibo_profile(sub_id: int):
+    from . import account_status
+    from .weibo_client import WeiboAccessError
+    sub = await asyncio.to_thread(watcher.get_sub, sub_id) if 0 < sub_id < 2**63 else None
+    if not sub or sub['platform'] != 'weibo':
+        raise HTTPException(404, '找不到这条微博订阅，请刷新订阅页面。')
+    if account_status.snapshot()['items']['weibo']['status'] == 'expired':
+        raise HTTPException(409, '微博登录已失效，请在设置中重新登录，或按住 Ctrl 点击，用当前浏览器打开。')
+    try:
+        await weibo_homepage.windows.open(sub['blogger_id'])
+    except weibo_homepage.ProfileUnavailable as error:
+        raise HTTPException(409, str(error)) from None
+    except WeiboAccessError as error:
+        raise HTTPException(502, str(error)) from None
+    except Exception:
+        # Browser exceptions can echo session data or navigation URLs.
+        raise HTTPException(502, '微博窗口未能打开，请重试或按住 Ctrl 点击，用当前浏览器打开。') from None
+    return {'ok': True}
 
 
 @app.get('/api/subs/{sub_id}/avatar')

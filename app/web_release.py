@@ -60,7 +60,7 @@ async def snapshot(name):
 
 def busy_reason():
     from . import (library_service, live_service, mail_delivery, settings_api, sub_search,
-                   subscription_batch, subscription_standby, task_manager, watcher)
+                   subscription_batch, subscription_standby, task_manager, watcher, weibo_homepage)
     if live_service.busy():
         return '正在检查直播、录制或整理录播'
     if task_manager.update_state()['active'] or task_manager._jobs or task_manager._archive_jobs:
@@ -72,7 +72,9 @@ def busy_reason():
     if subscription_standby._copy_job is not None and not subscription_standby._copy_job.done():
         return '正在同步媒体盘'
     if mail_delivery.busy():
-        return '正在处理下载或录播邮件'
+        return '正在处理邮件通知'
+    if weibo_homepage.windows.busy():
+        return '微博主页窗口正在使用，关闭后继续更新'
     from .weibo_auth import _LOGIN_LOCK
     if _LOGIN_LOCK.locked() or any(state['requests'] for state in sub_search._ASYNC_SEARCH.values()):
         return '平台登录或搜索正在进行'
