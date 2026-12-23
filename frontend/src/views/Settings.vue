@@ -8,6 +8,10 @@ import MailSettings from '../components/MailSettings.vue'
 
 const accounts = [{ platform: 'douyin', name: '抖音' }, { platform: 'weibo', name: '微博' }]
 const accountLabels = { signed_in:'已登录', signed_out:'未登录', expired:'登录已失效', pending:'正在核验', unknown:'暂时无法验证' }
+function loginAction(platform) {
+  const state = store.accountLogin[platform]
+  return state.saved || state.status === 'expired' ? '重新登录' : '登录'
+}
 const settings = ref(null), loading = ref(true), error = ref('')
 const startup = ref(null), startupLoading = ref(false), startupSaving = ref(false), startupError = ref('')
 const editing = ref(false), directory = ref(''), preview = ref(null), directoryError = ref(''), directoryBusy = ref('')
@@ -209,8 +213,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="account-foot">
             <span v-if="store.accountLogin[account.platform].checked_at" class="muted">最近核验 {{ checkTime(store.accountLogin[account.platform].checked_at) }}</span>
-            <button class="btn btn-ghost btn-sm" :disabled="!!store.accountLogin.pending" :aria-busy="store.accountLogin.pending===account.platform" :aria-label="(store.accountLogin[account.platform].saved?'重新登录':'登录')+account.name" @click="loginAccount(account.platform)">{{ store.accountLogin.pending===account.platform?'等待登录…':store.accountLogin[account.platform].saved?'重新登录':'登录' }}</button>
+            <button class="btn btn-ghost btn-sm" :disabled="!!store.accountLogin.pending" :aria-busy="store.accountLogin.pending===account.platform" :aria-label="loginAction(account.platform)+account.name" @click="loginAccount(account.platform)">{{ store.accountLogin.pending===account.platform?'等待登录…':loginAction(account.platform) }}</button>
           </div>
+          <p v-if="store.accountLogin[account.platform].status === 'unknown' && store.accountLogin[account.platform].saved" class="notice">登录信息已保留，后台会自动重试核验。</p>
           <p v-if="account.platform==='douyin' && store.accountLogin.douyin.limited" class="notice">平台最近一次仅返回部分公开作品。</p>
         </article>
       </div>

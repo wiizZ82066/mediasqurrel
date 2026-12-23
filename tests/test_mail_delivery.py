@@ -136,10 +136,10 @@ class MailDeliveryTests(unittest.TestCase):
                     raise sqlite3.OperationalError('locked')
                 update(key, **values)
 
-            def next_job():
+            def next_job(*args):
                 if self.client.sendmail.called:
                     loop.call_soon_threadsafe(inspected.set)
-                return claim()
+                return claim(*args)
 
             with patch.object(store, 'update', side_effect=unavailable), patch.object(store, 'claim', side_effect=next_job):
                 await delivery.start()
@@ -255,7 +255,8 @@ class MailDeliveryTests(unittest.TestCase):
             store.capture_recordings()
             with store.connect() as c:
                 self.assertEqual(store.preferences(c)['recording_since'], '2025-02-01T00:00:00.000Z')
-                self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0], 3)
+            self.assertFalse(store.public()['login_enabled'])
             self.assertTrue(store.public()['has_code'])
             self.assertEqual({r['id'] for r in store.public()['recent']}, {'existing', 'live-after'})
             self.save('newtarget@qq.com')
@@ -313,6 +314,115 @@ class MailDeliveryTests(unittest.TestCase):
         self.assertEqual(self.deliver_next()['state'], 'sent')
         self.assertEqual(key, store.queue_test(self.task['id']))
         self.assertIsNone(store.claim()[0])
+
+    def test_login_mail_is_opt_in_per_outage_and_never_needs_media_or_a_settings_page(self):
+        from app import account_status
+        accounts = {'weibo': 'expired', 'douyin': 'expired'}
+        self.assertIsNone(store.claim(accounts)[0])
+        self.assertFalse(store.public()['recent'])
+        store.save('sender@qq.com', 'target@qq.com', '', False, True)
+        sessions = {key: account_status.LocalSession('test-version', True) for key in accounts}
+
+        async def wait_for_sent(count):
+            async with asyncio.timeout(8):
+                while sum(row['state'] == 'sent' for row in store.public()['recent']) < count:
+                    await asyncio.sleep(.02)
+
+        async def run():
+            await delivery.start()
+            try:
+                with patch.object(account_status, '_local', side_effect=sessions.__getitem__), \
+                        patch.object(account_status.platform_worker, 'verify_account', return_value='expired'):
+                    account_status.start()
+                    try:
+                        await wait_for_sent(2)
+                        for _ in range(4):
+                            self.assertEqual(account_status.snapshot()['items']['weibo']['status'], 'expired')
+                        await account_status.stop()
+                        await delivery.stop()
+                        await delivery.start()
+                        account_status.start()
+                        async with asyncio.timeout(8):
+                            while delivery._accounts != accounts or delivery.busy() or delivery._wake.is_set():
+                                await asyncio.sleep(.02)
+                        self.assertEqual(self.client.sendmail.call_count, 2)
+                        # Even a brief recovery while SMTP is occupied rearms only Weibo.
+                        account_status.changed('weibo')
+                        sessions['weibo'] = account_status.LocalSession('new-version', True)
+                        account_status.wake('weibo')
+                        await wait_for_sent(3)
+                    finally:
+                        await account_status.stop()
+            finally:
+                await delivery.stop()
+
+        with patch.object(media, 'task_by_id', side_effect=AssertionError), \
+                patch.object(media, 'workspace', side_effect=AssertionError), \
+                patch.object(db, 'connect', side_effect=OSError('media drive offline')):
+            asyncio.run(run())
+        rows = store.public()['recent']
+        self.assertCountEqual([row['login_platform'] for row in rows], ['weibo', 'douyin', 'weibo'])
+        self.assertEqual(self.client.sendmail.call_count, 3)
+        for call in self.client.sendmail.call_args_list:
+            message = BytesParser(policy=policy.default).parsebytes(call.args[2])
+            self.assertEqual(message['To'], 'target@qq.com')
+            self.assertRegex(message['Subject'], 'Media Squirrel · (微博|抖音)登录已失效')
+            self.assertEqual(message.get_content_type(), 'text/plain')
+            self.assertIn('设置 → 平台账号', message.get_content())
+            self.assertNotIn('test-version', message.get_content())
+            self.assertNotIn('example1234', message.get_content())
+
+    def test_unknown_does_not_send_or_rearm_and_recovery_cancels_stale_retries(self):
+        store.save('sender@qq.com', 'target@qq.com', '', True, True)
+        for status in ('signed_out', 'pending', 'unknown', 'signed_in'):
+            self.assertIsNone(store.claim({'weibo': status})[0])
+        self.assertFalse(store.public()['recent'])
+        expired = {'weibo': 'expired'}
+        job, _ = store.claim(expired)
+        store.update(job['id'], state='queued')
+        store.initialize()
+        self.assertEqual(store.claim(), (None, None))
+        self.assertEqual(store.claim({'weibo': 'unknown'}), (None, None))
+        self.assertEqual(store.claim(expired)[0]['id'], job['id'])
+        store.update(job['id'], state='failed')
+        store.claim({'weibo': 'signed_in'})
+        self.assertEqual(store.public()['recent'][0]['state'], 'cancelled')
+        with self.assertRaises(ValueError):
+            store.retry(job['id'])
+        self.assertNotEqual(store.claim(expired)[0]['id'], job['id'])
+
+    def test_relogin_during_smtp_connection_drops_the_pending_reminder(self):
+        store.save('sender@qq.com', 'target@qq.com', '', False, True)
+        job, preferences = store.claim({'douyin': 'expired'})
+        with patch.object(delivery, '_accounts', {'douyin': 'expired'}):
+            def connect(_):
+                delivery._accounts['douyin'] = 'signed_in'
+                return self.client
+            self.open_client.side_effect = connect
+            delivery.deliver(job, preferences)
+            self.assertIsNone(store.claim(delivery._accounts)[0])
+        self.client.sendmail.assert_not_called()
+        self.assertEqual(store.public()['recent'][0]['state'], 'cancelled')
+
+    def test_login_and_attachment_preferences_are_independent_and_recipient_change_cancels_retries(self):
+        store.save('sender@qq.com', 'target@qq.com', '', True, True)
+        self.assertTrue(self.save()['login_enabled'])  # Older client does not reset the switch.
+        store.capture(self.task)
+        expired = {'weibo': 'expired'}
+        job, _ = store.claim(expired)
+        self.assertEqual(job['login_platform'], 'weibo')
+        store.update(job['id'], state='queued')
+        store.save('sender@qq.com', 'target@qq.com', '', True, False)
+        self.assertEqual(store.claim(expired)[0]['id'], self.task['id'])
+        store.update(self.task['id'], state='sent')
+        store.save('sender@qq.com', 'target@qq.com', '', False, True)
+        self.assertIsNone(store.claim(expired)[0])
+        store.claim({'weibo': 'signed_in'})
+        job, _ = store.claim(expired)
+        store.update(job['id'], state='queued')
+        store.save('sender@qq.com', 'new@qq.com', '', False, True)
+        self.assertIsNone(store.claim(expired)[0])
+        self.assertFalse(store.public()['active'])
 
     def test_changing_recipient_cannot_redirect_previously_queued_attachments(self):
         store.capture(self.task)

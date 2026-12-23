@@ -1,4 +1,4 @@
-"""Deliver work attachments and recording receipts on one background mail worker."""
+"""One background worker for attachments, recording receipts and login alerts."""
 import asyncio
 from contextlib import closing
 from email import policy
@@ -20,6 +20,8 @@ _worker = None
 _enabled = False
 _closing = threading.Event()
 _pending_recordings = set()
+_accounts = {}
+_recovered_logins = set()
 _recover = asyncio.Event()
 _working = False
 
@@ -96,6 +98,14 @@ def _weibo_message(work, scratch, limit, job, sender, recipient):
 
 def _messages(job, preferences, work, limit, single_weibo):
     sender, recipient = preferences['sender'], preferences['recipient']
+    if job.get('login_platform'):
+        name = mail_store.LOGIN_PLATFORMS[job['login_platform']]
+        message = _envelope(f'Media Squirrel · {name}登录已失效', job, sender, recipient, 1)
+        message.set_content(f'Media Squirrel 保存的{name}登录已失效，可能影响订阅扫描和下载。\n\n'
+                            f'请在运行程序的电脑上打开「设置 → 平台账号」，重新登录{name}。\n'
+                            '本次失效只提醒一次。恢复登录后，下一次失效会再次提醒。')
+        yield 1, 1, message
+        return
     if job.get('recording_body') is not None:
         message = _envelope('录播完成 · ' + job['caption'], job, sender, recipient, 1)
         message.set_content(job['recording_body'])
@@ -132,7 +142,7 @@ def deliver(job, preferences):
     wire_bytes = 0
     try:
         work = None
-        if job.get('recording_body') is None:
+        if not job.get('login_platform') and job.get('recording_body') is None:
             task = mail_media.task_by_id(job['task_id'])
             if not task:
                 failure(job, '当前数据库中没有这条可投递的下载记录，请确认媒体盘已连接。', retryable=True)
@@ -173,6 +183,11 @@ def deliver(job, preferences):
                             mail_store.update(key, wire_limit=new_limit)
                             failure(job, '邮箱单封容量已改变，稍后将重新准备附件。', retryable=True)
                             return
+                platform = job.get('login_platform')
+                if platform and (_accounts.get(platform) != 'expired' or platform in _recovered_logins):
+                    # A login can complete while connecting to SMTP. Reconcile before sending.
+                    mail_store.update(key, state='queued', due=time.time())
+                    return
                 mail_store.update(key, state='sending', reason='')
                 handed_off = True
                 refused = client.sendmail(preferences['sender'], [preferences['recipient']], data)
@@ -215,7 +230,8 @@ def deliver(job, preferences):
         if handed_off:
             mail_store.reschedule(key)
         else:
-            failure(job, '暂时无法读取作品或连接 QQ 邮箱，稍后会重新尝试。', retryable=True)
+            reason = '暂时无法连接 QQ 邮箱，稍后会重新尝试。' if job.get('login_platform') else '暂时无法读取作品或连接 QQ 邮箱，稍后会重新尝试。'
+            failure(job, reason, retryable=True)
     except HTTPException:
         failure(job, '作品文件暂不可读取，请确认媒体盘和作品位置。', retryable=True)
     except ValueError as error:
@@ -240,6 +256,16 @@ def deliver(job, preferences):
 def notify():
     if _wake is not None:
         _wake.set()
+
+
+def account_checked(platform, status):
+    """Called on the owner loop. No credentials or browser data enter the queue."""
+    if _worker is None or platform not in mail_store.LOGIN_PLATFORMS or _accounts.get(platform) == status:
+        return
+    _accounts[platform] = status
+    if status == 'signed_in':
+        _recovered_logins.add(platform)
+    notify()
 
 
 async def completed(task):
@@ -292,7 +318,14 @@ async def loop(ready):
                 receipt = None
                 ready = True
             await _capture_pending()
-            job, value = await asyncio.to_thread(mail_store.claim)
+            # Preserve recoveries even if the next outage starts while a large mail is sending.
+            recovered = _recovered_logins.copy()
+            _recovered_logins.clear()
+            try:
+                job, value = await asyncio.to_thread(mail_store.claim, _accounts.copy(), recovered)
+            except (OSError, sqlite3.Error):
+                _recovered_logins.update(recovered)
+                raise
             if job:
                 receipt = await asyncio.to_thread(deliver, job, value)
                 continue
@@ -336,12 +369,14 @@ async def stop():
     if _worker:
         await _worker
     _pending_recordings.clear()
+    _accounts.clear()
+    _recovered_logins.clear()
     _worker, _wake = None, None
 
 
-async def save(sender, recipient, code, enabled):
+async def save(sender, recipient, code, enabled, login_enabled=None):
     global _enabled
-    result = await asyncio.to_thread(mail_store.save, sender, recipient, code, enabled)
+    result = await asyncio.to_thread(mail_store.save, sender, recipient, code, enabled, login_enabled)
     _enabled = result['enabled']
     notify()
     return result

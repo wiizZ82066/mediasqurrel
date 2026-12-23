@@ -27,8 +27,11 @@ def settings():
 async def save(body: dict):
     if not all(isinstance(body.get(k), str) for k in ('sender', 'recipient', 'code')) or type(body.get('enabled')) is not bool:
         raise HTTPException(400, '请填写邮箱地址、授权码及自动发送选项。')
+    if 'login_enabled' in body and type(body['login_enabled']) is not bool:
+        raise HTTPException(400, '请选择是否开启登录失效提醒。')
     try:
-        return private(await mail_delivery.save(body['sender'], body['recipient'], body['code'], body['enabled']))
+        return private(await mail_delivery.save(body['sender'], body['recipient'], body['code'], body['enabled'],
+                                                body.get('login_enabled')))
     except ValueError as error:
         raise HTTPException(400, str(error)) from None
 

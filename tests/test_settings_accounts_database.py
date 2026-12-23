@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from app import account_status, config, database_location as location, db
+from app import account_status, config, database_location as location, db, douyin_auth, weibo_auth
 
 
 class DouyinAccountRequestTests(unittest.TestCase):
@@ -23,7 +23,8 @@ class DouyinAccountRequestTests(unittest.TestCase):
             page.url = 'https://www.douyin.com/'
             for data, expected in (({'status_code': 0, 'user': {'uid': '123'}}, 'signed_in'),
                                    ({'status_code': 0, 'user': {}}, 'unknown'),
-                                   ({'status_code': 401, 'status_msg': '未登录'}, 'expired')):
+                                   ({'status_code': 401, 'status_msg': '未登录'}, 'expired'),
+                                   ({'status_code': 429, 'status_msg': '未登录或请求过于频繁'}, 'unknown')):
                 page.evaluate.return_value = data
                 self.assertEqual(account_status._verify('douyin', threading.Event()), expected)
             self.assertIn('/user/profile/self/', page.evaluate.call_args.args[0])
@@ -54,7 +55,13 @@ class WeiboAccountRequestTests(unittest.TestCase):
             for flag, expected in [(True, 'signed_in'), (False, 'expired'), (None, 'unknown')]:
                 page_check.return_value = {'ok': 1, 'data': {'login': flag}}
                 self.assertEqual(account_status._verify('weibo', stop), expected)
+            for payload in ({'ok': 0, 'msg': '访问拥堵'}, {'ok': 1, 'data': {'login': False}, 'msg': '系统繁忙'},
+                            {'ok': 1, 'data': {'login': False}, 'errno': 429}, {'ok': 1, 'data': []}):
+                page_check.return_value = payload
+                self.assertEqual(account_status._verify('weibo', stop), 'unknown')
             browser.reset_mock()
+            response.json.return_value = {'ok': 0, 'msg': '访问拥堵'}
+            self.assertEqual(account_status._verify('weibo', stop), 'unknown')
             response.status = 429
             self.assertEqual(account_status._verify('weibo', stop), 'unknown')
             browser.assert_not_called()
@@ -62,6 +69,27 @@ class WeiboAccountRequestTests(unittest.TestCase):
             page_check.return_value = {'ok': 1, 'data': {'login': True}}
             self.assertEqual(account_status._verify('weibo', stop), 'signed_in')
             browser.assert_called_once()
+
+    def test_actual_local_expiry_is_distinct_from_absent_unverified_or_damaged_login_files(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(config, 'DATA_DIR', folder), \
+                patch.object(douyin_auth, 'COOKIE_PATH', str(Path(folder) / 'douyin.json')), \
+                patch.object(douyin_auth, 'STATUS_PATH', str(Path(folder) / 'douyin_meta.json')):
+            def states():
+                return [row['status'] for row in account_status.snapshot()['items'].values()]
+
+            self.assertEqual(states(), ['signed_out', 'signed_out'])
+            cookie = {'name': 'SUB', 'domain': '.weibo.cn', 'value': 'sample', 'expires': time.time() - 1}
+            weibo_auth._path().write_text(json.dumps({'verified': False, 'cookies': [cookie]}))
+            Path(douyin_auth.COOKIE_PATH).write_text('invalid')
+            self.assertEqual(states(), ['signed_out', 'signed_out'])
+            weibo_auth._path().write_text(json.dumps({'verified': True, 'cookies': [cookie]}))
+            with patch.object(douyin_auth.time, 'time', return_value=cookie['expires'] - 20):
+                douyin_auth.save_cookies([{**cookie, 'domain': '.douyin.com', 'name': 'sessionid'}], verified=True)
+            self.assertEqual(states(), ['expired', 'expired'])
+            self.assertEqual(weibo_auth.load_cookies(), [])
+            self.assertFalse(douyin_auth.auth_status()['saved_login'])
+            weibo_auth._path().write_text(json.dumps({'verified': True, 'cookies': [cookie, {**cookie, 'expires': -1}]}))
+            self.assertEqual(states(), ['expired', 'pending'])
 
 
 class DatabaseLocationTests(unittest.TestCase):

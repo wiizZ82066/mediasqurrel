@@ -8,12 +8,14 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+import uuid
 
 from . import config, db, mail_media, mail_recording
 from .archive import atomic_write_text
 
 LIMIT = 32 * 1024**2  # Multipart ceiling and fallback when SMTP does not advertise SIZE.
 RESEND_DELAY = 120
+LOGIN_PLATFORMS = {'weibo': '微博', 'douyin': '抖音'}
 _ADDRESS = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}@(?:qq|foxmail)\.com', re.I)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS preferences(
@@ -93,7 +95,12 @@ def initialize(receipt=None):
             c.execute('UPDATE preferences SET recording_since=? WHERE id=1', (utc_now(),))
         if version < 2:
             c.execute('ALTER TABLE delivery ADD COLUMN resend_for INTEGER NOT NULL DEFAULT 0')
-            c.execute('PRAGMA user_version=2')
+        if version < 3:
+            c.execute('ALTER TABLE preferences ADD COLUMN login_enabled INTEGER NOT NULL DEFAULT 0')
+            c.execute('ALTER TABLE delivery ADD COLUMN login_platform TEXT')
+            c.execute('ALTER TABLE delivery ADD COLUMN login_active INTEGER NOT NULL DEFAULT 0')
+            c.execute('CREATE UNIQUE INDEX mail_login_active ON delivery(login_platform) WHERE login_active=1')
+            c.execute('PRAGMA user_version=3')
         if receipt:
             key, ordinal = receipt
             now = time.time()
@@ -134,19 +141,19 @@ def preferences(c):
 def public():
     with connect() as c:
         p = preferences(c)
-        recent = [dict(r) for r in c.execute('''SELECT id,sample,state,done,total,reason,updated,due,caption,
+        recent = [dict(r) for r in c.execute('''SELECT id,sample,state,done,total,reason,updated,due,caption,login_platform,
             recording_body IS NOT NULL AS recording FROM delivery
             ORDER BY updated DESC LIMIT 8''')]
         active = c.execute("SELECT count(*) FROM delivery WHERE state IN ('queued','preparing','sending')").fetchone()[0]
     return dict(sender=p['sender'], recipient=p['recipient'], has_code=bool(p['sealed']), enabled=bool(p['enabled']),
-                supported=os.name == 'nt', recent=recent, active=active)
+                login_enabled=bool(p['login_enabled']), supported=os.name == 'nt', recent=recent, active=active)
 
 
 def utc_now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
-def save(sender, recipient, code, enabled):
+def save(sender, recipient, code, enabled, login_enabled=None):
     sender, recipient = sender.strip().lower(), recipient.strip().lower()
     if not _ADDRESS.fullmatch(sender) or not _ADDRESS.fullmatch(recipient):
         raise ValueError('请填写完整的 QQ 邮箱或 Foxmail 邮箱地址。')
@@ -161,13 +168,15 @@ def save(sender, recipient, code, enabled):
         if not blob:
             raise ValueError('请为发件邮箱填写 SMTP 授权码。')
         changed = (old['sender'], old['recipient']) != (sender, recipient)
-        if changed or not enabled:
-            states = "state IN ('queued','failed','uncertain')"
-            scope = '' if changed else ' AND sample=0'
-            c.execute(f"UPDATE delivery SET state='cancelled',reason='邮箱设置已更改' WHERE {states}{scope}")
+        if login_enabled is None:  # Older settings pages do not know about account mail.
+            login_enabled = bool(old['login_enabled']) and not changed
+        c.execute("""UPDATE delivery SET state='cancelled',reason='邮箱设置已更改'
+            WHERE state IN ('queued','failed','uncertain')
+            AND (? OR (sample=0 AND ((login_platform IS NULL AND ?) OR (login_platform IS NOT NULL AND ?))))""",
+                  (changed, not enabled, not login_enabled))
         since = utc_now() if enabled and (not old['enabled'] or changed) else old['since']
-        c.execute('UPDATE preferences SET sender=?,recipient=?,sealed=?,enabled=?,since=? WHERE id=1',
-                  (sender, recipient, blob, int(enabled), since))
+        c.execute('UPDATE preferences SET sender=?,recipient=?,sealed=?,enabled=?,since=?,login_enabled=? WHERE id=1',
+                  (sender, recipient, blob, int(enabled), since, int(login_enabled)))
     return public()
 
 
@@ -249,16 +258,48 @@ def queue_test(task_id):
         return key
 
 
-def claim():
+def _login_alerts(c, accounts, recovered, enabled):
+    """One durable alert per outage. Only a confirmed login can arm the next one."""
+    now = time.time()
+    active = {row[0] for row in c.execute('SELECT login_platform FROM delivery WHERE login_active=1')}
+    expired = []
+    for platform, name in LOGIN_PLATFORMS.items():
+        status = accounts.get(platform)
+        if platform in active and (status == 'signed_in' or platform in recovered):
+            c.execute("""UPDATE delivery SET login_active=0,
+                state=CASE WHEN state IN ('queued','failed') THEN 'cancelled' ELSE state END,
+                reason=CASE WHEN state IN ('queued','failed') THEN '登录已恢复' ELSE reason END
+                WHERE login_active=1 AND login_platform=?""", (platform,))
+            active.remove(platform)
+        if not enabled or status != 'expired':
+            continue
+        expired.append(platform)
+        if platform not in active:
+            key = 'login-' + uuid.uuid4().hex
+            c.execute("""INSERT INTO delivery
+                (id,task_id,sample,state,due,updated,total,caption,login_platform,login_active)
+                VALUES (?,?,0,'queued',?,?,1,?,?,1)""",
+                      (key, key, now, now, f'{name}登录已失效', platform))
+    return expired
+
+
+def claim(accounts=None, recovered=()):
     with connect() as c:
         c.execute('BEGIN IMMEDIATE')
-        row = c.execute("SELECT * FROM delivery WHERE state='queued' AND due<=? ORDER BY sample DESC,due LIMIT 1",
-                        (time.time(),)).fetchone()
+        p = preferences(c)
+        expired = _login_alerts(c, accounts or {}, recovered, p['login_enabled'])
+        # On restart, wait for a fresh verdict before retrying an old login alert.
+        eligible = "state='queued' AND login_platform IS NULL"
+        if expired:
+            slots = ','.join('?' for _ in expired)
+            eligible = f"state='queued' AND (login_platform IS NULL OR (login_active=1 AND login_platform IN ({slots})))"
+        row = c.execute(f"""SELECT * FROM delivery WHERE {eligible} AND due<=?
+                        ORDER BY sample DESC,login_active DESC,due LIMIT 1""", (*expired, time.time())).fetchone()
         if not row:
-            due = c.execute("SELECT min(due) FROM delivery WHERE state='queued'").fetchone()[0]
+            due = c.execute(f"SELECT min(due) FROM delivery WHERE {eligible}", expired).fetchone()[0]
             return None, max(0, due - time.time()) if due is not None else None
         c.execute("UPDATE delivery SET state='preparing', updated=? WHERE id=?", (time.time(), row['id']))
-        return dict(row), dict(preferences(c))
+        return dict(row), dict(p)
 
 
 def update(key, **values):
@@ -271,8 +312,14 @@ def update(key, **values):
 def retry(key):
     with connect() as c:
         c.execute('BEGIN IMMEDIATE')
-        row = c.execute('SELECT state,sample FROM delivery WHERE id=?', (key,)).fetchone()
-        if not row or row['state'] != 'failed' or (not row['sample'] and not preferences(c)['enabled']):
+        row = c.execute('SELECT state,sample,login_platform,login_active FROM delivery WHERE id=?', (key,)).fetchone()
+        if not row or row['state'] != 'failed':
+            raise ValueError('这次投递当前不可重试。')
+        p = preferences(c)
+        if row['login_platform']:
+            if not p['login_enabled'] or not row['login_active']:
+                raise ValueError('该登录提醒已结束或关闭。')
+        elif not row['sample'] and not p['enabled']:
             raise ValueError('这次投递当前不可重试。')
         c.execute("UPDATE delivery SET state='queued',due=?,updated=?,attempts=0,reason='' WHERE id=?",
                   (time.time(), time.time(), key))

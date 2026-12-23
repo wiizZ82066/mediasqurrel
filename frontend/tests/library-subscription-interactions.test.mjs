@@ -49,7 +49,8 @@ function mediaDouble() {
 }
 
 function setupComponent(name, t, savedState = {}, sharedStore = null) {
-  const filename = fileURLToPath(new URL(name === 'App' ? '../src/App.vue' : `../src/views/${name}.vue`, import.meta.url))
+  const directory = name === 'App' ? '' : name === 'MailSettings' ? 'components/' : 'views/'
+  const filename = fileURLToPath(new URL(`../src/${directory}${name}.vue`, import.meta.url))
   const { descriptor, errors } = parse(fs.readFileSync(filename, 'utf8'), { filename })
   assert.deepEqual(errors, [])
   const script = compileScript(descriptor, { id: name })
@@ -607,6 +608,30 @@ test('closing either login window allows retry and preserves any previously save
     request.mock.mockImplementation(async () => ({ok:true, logged_in:true}))
     assert.equal(await loginAccount(platform), true)
   }
+})
+
+test('login alerts save independently, keep the existing credential and ignore a stale refresh', async t => {
+  const {state, api} = setupComponent('MailSettings', t)
+  const original = {sender:'sender@qq.com', recipient:'target@qq.com', has_code:true,
+    enabled:true, login_enabled:false, supported:true, active:0, recent:[]}
+  api.mailSettings = async () => original
+  await state.load()
+  assert.equal(state.changed.value, false)
+  assert.equal(state.needsCode.value, false)
+  const old = deferred()
+  api.mailSettings = () => old.promise
+  const refresh = state.refresh()
+  state.fields.login_enabled = true
+  assert.equal(state.changed.value, true)
+  api.saveMail = async payload => {
+    assert.deepEqual(payload, {sender:original.sender, recipient:original.recipient, code:'', enabled:true, login_enabled:true})
+    return {...original, login_enabled:true}
+  }
+  await state.save()
+  old.resolve(original)
+  await refresh
+  assert.equal(state.changed.value, false)
+  assert.match(state.summary.value, /录播完成提醒.*登录失效提醒/)
 })
 
 test('settings performs only the explicit lightweight checks and prevents repeated submissions', async t => {

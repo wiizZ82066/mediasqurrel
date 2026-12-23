@@ -109,10 +109,12 @@ def session_snapshot():
         saved, cookies = _status_metadata(), load_cookies()
         present = has_login_cookie(cookies)
         version = _revision()
-        matches = present and version is not None and saved.get('revision') == version
+        same_file = version is not None and saved.get('revision') == version
+        matches = present and same_file
         limited = matches and saved.get('profile_limited') is True
         verified_at = saved.get('verified_at') if matches and not limited else None
         status = {"logged_in": present and not limited, "saved_login": present, "profile_limited": limited,
+                  "expired": not present and same_file and has_login_cookie(cookies, now=0),
                   "cookie_count": len(cookies), "updated_at": saved.get("updated_at", ""), "note": ""}
         return version, status, verified_at
 
@@ -129,6 +131,9 @@ def account_response_status(data):
     if data.get('status_code') == 0 and uid.isascii() and uid.isdigit() and int(uid) > 0:
         return 'signed_in'
     reason = str(data.get('status_msg') or '').lower()
+    if data.get('status_code') in (403, 429, '403', '429') or any(
+            term in reason for term in ('拥堵', '频繁', '繁忙', '限流', 'too many requests')):
+        return 'unknown'
     if data.get('status_code') not in (0, None) and any(
             phrase in reason for phrase in ('未登录', '请先登录', '登录已过期', 'not logged in', 'login required')):
         return 'expired'
@@ -200,7 +205,7 @@ def is_logged_in() -> bool:
     return bool(auth_status().get("logged_in"))
 
 
-def has_login_cookie(cookies: list[dict]) -> bool:
+def has_login_cookie(cookies: list[dict], *, now=None) -> bool:
     for cookie in cookies:
         if not isinstance(cookie, dict) or cookie.get('name') != _LOGIN_COOKIE:
             continue
@@ -212,7 +217,7 @@ def has_login_cookie(cookies: list[dict]) -> bool:
             expiry = float(cookie.get('expires', -1))
         except (TypeError, ValueError):
             continue
-        if math.isfinite(expiry) and (expiry < 0 or expiry > time.time()):
+        if math.isfinite(expiry) and (expiry < 0 or expiry > (time.time() if now is None else now)):
             return True
     return False
 

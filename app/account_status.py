@@ -22,6 +22,7 @@ class LocalSession(NamedTuple):
     saved: bool
     limited: bool = False
     verified_at: float | None = None
+    expired: bool = False
 
 
 class Check(NamedTuple):
@@ -33,12 +34,21 @@ class Check(NamedTuple):
 def _local(platform):
     if platform == 'douyin':
         version, data, verified = douyin_auth.session_snapshot()
-        return LocalSession(version, data['saved_login'], data['profile_limited'], verified)
+        return LocalSession(version, data['saved_login'], data['profile_limited'], verified, data['expired'])
     try:
         stat = weibo_auth._path().stat()
     except OSError:
         return LocalSession(None, False)
-    return LocalSession(f'{stat.st_mtime_ns}:{stat.st_size}', weibo_auth.auth_status()['saved'])
+    data = weibo_auth.auth_status()
+    return LocalSession(f'{stat.st_mtime_ns}:{stat.st_size}', data['saved'], expired=data['expired'])
+
+
+def _status(session, current):
+    if current:
+        return current.status
+    if session.expired:
+        return 'expired'
+    return 'pending' if session.saved else 'signed_out'
 
 
 def _current(session, previous, now):
@@ -77,7 +87,7 @@ def snapshot():
         if current != previous or (session.saved and not _remaining(current, now)):
             wake(platform)
         items[platform] = {
-            'status': current.status if current else ('pending' if session.saved else 'signed_out'),
+            'status': _status(session, current),
             'saved': session.saved, 'limited': session.limited,
             'checked_at': datetime.fromtimestamp(current.timestamp, timezone.utc).isoformat(timespec='seconds') if current else None,
         }
@@ -97,7 +107,11 @@ def _weibo_api_status():
                 url, timeout=3500, max_redirects=0,
                 headers={'Referer': 'https://m.weibo.cn/', 'X-Requested-With': 'XMLHttpRequest'})
             if response.status == 200 and response.url == url:
-                return 'signed_in' if weibo_auth._confirmed_login(response.json()) else None
+                payload = response.json()
+                if weibo_auth._confirmed_login(payload):
+                    return 'signed_in'
+                # Only a real guest response needs the normal browser sign-in redirect.
+                return None if weibo_auth._confirmed_guest(payload) else 'unknown'
             if response.status in (301, 302, 303, 307, 308):
                 return None
             return 'unknown'
@@ -127,7 +141,7 @@ def _verify(platform, stop):
             payload = session.request('/api/config', '账号状态')
             if weibo_auth._confirmed_login(payload):
                 return 'signed_in'
-            if payload.get('ok') == 1 and (payload.get('data') or {}).get('login') is False:
+            if weibo_auth._confirmed_guest(payload):
                 return 'expired'
             return 'unknown'
     from .browser import launch_chrome, skip_preview_assets, sync_playwright
@@ -163,15 +177,18 @@ def _verify(platform, stop):
 
 def changed(platform):
     # Interactive login already verified the account against the platform.
+    from . import mail_delivery
     session = _local(platform)
     if session.saved and session.version:
         _results[platform] = Check(session.version, 'signed_in', time.time())
+        mail_delivery.account_checked(platform, 'signed_in')
     else:
         _results.pop(platform, None)
     wake(platform)
 
 
 async def _run(platform, event, stop):
+    from . import mail_delivery
     from .task_manager import broadcast
     published = None
     while not stop.is_set():
@@ -199,8 +216,10 @@ async def _run(platform, event, stop):
             _results[platform] = current
         else:
             _results.pop(platform, None)
-        state = (session.saved, session.limited, current)
+        status = _status(session, current)
+        state = (session.saved, session.limited, status, current)
         if state != published:
+            mail_delivery.account_checked(platform, status)
             await broadcast({'type': 'account_status', 'platform': platform})
             published = state
         delay = _remaining(current, time.time()) if current else INTERVAL

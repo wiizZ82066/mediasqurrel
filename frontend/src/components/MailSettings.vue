@@ -1,25 +1,35 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
+import { onTaskEvent } from '../store.js'
 
 const settings = ref(null), example = ref(null), busy = ref(''), error = ref(''), notice = ref('')
-const fields = reactive({ sender: '', recipient: '', code: '', enabled: false })
+const fields = reactive({ sender: '', recipient: '', code: '', enabled: false, login_enabled: false })
 const expanded = ref(false)
 const labels = { queued: '等待发送', preparing: '正在准备邮件', sending: '正在发送', sent: 'QQ 邮箱已接收',
   failed: '发送失败', cancelled: '已取消' }
-let timer, alive = true
+let timer, unsubscribe, alive = true, read = 0
 const changed = computed(() => settings.value && (fields.sender.trim() !== settings.value.sender ||
-  fields.recipient.trim() !== settings.value.recipient || fields.enabled !== settings.value.enabled || !!fields.code))
+  fields.recipient.trim() !== settings.value.recipient || fields.enabled !== settings.value.enabled ||
+  fields.login_enabled !== settings.value.login_enabled || !!fields.code))
 const needsCode = computed(() => !settings.value?.has_code || fields.sender.trim().toLowerCase() !== settings.value.sender)
+const summary = computed(() => {
+  const active = []
+  if (settings.value?.enabled) active.push('作品附件和录播完成提醒')
+  if (settings.value?.login_enabled) active.push('登录失效提醒')
+  return active.length ? active.join('、') + '将发到 ' + settings.value.recipient : '可接收作品附件、录播完成和登录失效提醒'
+})
 
 function apply(value) {
+  read++
   settings.value = value
   clearTimeout(timer)
   if (alive && value.active && !document.hidden) timer = setTimeout(refresh, value.recent.some(r => r.state === 'sending') ? 2000 : 5000)
 }
 async function refresh() {
-  try { const value = await api.mailSettings(); if (alive) { apply(value); if (!busy.value) error.value = '' } }
-  catch { if (alive) { error.value = '暂时无法读取投递状态。'; timer = setTimeout(refresh, 10000) } }
+  const current = ++read
+  try { const value = await api.mailSettings(); if (alive && current === read) { apply(value); if (!busy.value) error.value = '' } }
+  catch { if (alive && current === read) { error.value = '暂时无法读取投递状态。'; timer = setTimeout(refresh, 10000) } }
 }
 function visible() { if (!document.hidden) refresh(); else clearTimeout(timer) }
 async function action(key, fn) {
@@ -33,7 +43,7 @@ async function load() {
     const value = await api.mailSettings()
     if (!alive) return
     apply(value)
-    Object.assign(fields, { sender: value.sender, recipient: value.recipient, enabled: value.enabled })
+    Object.assign(fields, { sender: value.sender, recipient: value.recipient, enabled: value.enabled, login_enabled: value.login_enabled })
     expanded.value = !value.has_code
   })
 }
@@ -63,16 +73,29 @@ async function retry(row) {
   })
 }
 function date(seconds) { return new Date(seconds * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }
-onMounted(() => { load(); document.addEventListener('visibilitychange', visible) })
-onBeforeUnmount(() => { alive = false; clearTimeout(timer); fields.code = ''; document.removeEventListener('visibilitychange', visible) })
+function toggle() {
+  expanded.value = !expanded.value
+  if (expanded.value && settings.value) refresh()
+}
+onMounted(() => {
+  load()
+  document.addEventListener('visibilitychange', visible)
+  unsubscribe = onTaskEvent(event => {
+    if (event.type === 'account_status' && settings.value?.login_enabled && expanded.value && !document.hidden) {
+      clearTimeout(timer)
+      timer = setTimeout(refresh, 1000)
+    }
+  })
+})
+onBeforeUnmount(() => { alive = false; unsubscribe?.(); clearTimeout(timer); fields.code = ''; document.removeEventListener('visibilitychange', visible) })
 </script>
 
 <template>
   <section class="mail-section" aria-labelledby="mail-heading">
     <h2 id="mail-heading">邮件通知</h2>
     <div class="mail-sheet">
-      <button class="mail-toggle" type="button" :aria-expanded="expanded" aria-controls="mail-preferences" @click="expanded = !expanded">
-        <span><strong>QQ 邮箱</strong><small>{{ settings?.enabled ? '作品附件和录播完成提醒将发到 ' + settings.recipient : '接收作品附件和录播完成提醒' }}</small></span>
+      <button class="mail-toggle" type="button" :aria-expanded="expanded" aria-controls="mail-preferences" @click="toggle">
+        <span><strong>QQ 邮箱</strong><small>{{ summary }}</small></span>
         <span class="toggle-label">{{ expanded ? '收起' : '设置' }}</span>
       </button>
       <div v-if="expanded && settings" id="mail-preferences" class="mail-body">
@@ -87,6 +110,8 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer); fields.code = ''; do
           <p class="hint">在发件邮箱开启 SMTP 后生成授权码。<a href="https://mail.qq.com/" target="_blank" rel="noopener noreferrer">打开 QQ 邮箱</a></p>
           <label class="check-line"><input v-model="fields.enabled" type="checkbox">下载或录播完成后自动发邮件</label>
           <p class="hint">一条微博发一封，优先附原图和 Live 原件。超出容量时先缩小视频，必要时再缩小图片。抖音大作品分封发送，录播入库后发送文字摘要。</p>
+          <label class="check-line"><input v-model="fields.login_enabled" type="checkbox">微博或抖音登录失效时发邮件</label>
+          <p class="hint">仅检查程序保存的登录。每个平台失效时提醒一次，恢复后自动重置。网络超时、平台拥堵或普通浏览器未登录都不会触发提醒。</p>
           <button class="btn btn-primary btn-sm" type="submit" :disabled="!!busy || !settings.supported || !changed">{{ busy === 'save' ? '正在保存…' : '保存邮箱设置' }}</button>
         </form>
         <div class="test-area">
@@ -101,7 +126,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer); fields.code = ''; do
         <div v-if="settings.recent.length" class="history">
           <h3>最近投递</h3>
           <div v-for="row in settings.recent" :key="row.id" class="receipt">
-            <div><strong>{{ row.recording ? '录播完成' : row.sample ? '测试作品' : '下载作品' }} · {{ labels[row.state] }}</strong>
+            <div><strong>{{ row.login_platform ? '登录提醒' : row.recording ? '录播完成' : row.sample ? '测试作品' : '下载作品' }} · {{ labels[row.state] }}</strong>
               <p v-if="row.caption">{{ row.caption }}</p>
               <small>{{ date(row.updated) }}<template v-if="row.total"> · {{ row.done }}/{{ row.total }} 封</template></small>
               <p v-if="row.reason">{{ row.reason }}</p>
@@ -122,6 +147,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer); fields.code = ''; do
 .mail-sheet{border:1px solid var(--border);border-radius:14px;background:var(--surface);box-shadow:var(--shadow-card)}
 .mail-toggle,.example,.receipt{display:flex;align-items:center;justify-content:space-between;gap:16px}
 .mail-toggle{width:100%;border:0;border-radius:14px;background:transparent;color:inherit;text-align:left;padding:17px 20px;cursor:pointer;font:inherit}
+.mail-toggle>span:first-child{min-width:0;overflow-wrap:anywhere}
 .mail-toggle:hover{background:var(--surface-hover,#f5f7f9)}.toggle-label,.hint a{color:var(--accent,#375e96)}.toggle-label{font-size:13px;flex-shrink:0}
 .mail-body{border-top:1px solid var(--border);padding:18px 20px}.mail-section strong,.mail-section h3{font-size:14px;font-weight:650}
 .mail-section small,.hint,.receipt p,.feedback{display:block;color:var(--text-secondary,#536073);font-size:13px;line-height:1.6}

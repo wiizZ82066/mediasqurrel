@@ -1,6 +1,7 @@
 """Explicit Weibo login; importing or checking status never opens a browser."""
 import datetime as dt
 import json
+import math
 from pathlib import Path
 import time
 import threading
@@ -16,7 +17,7 @@ def _path():
     return Path(config.DATA_DIR) / 'weibo_cookies.json'
 
 
-def _allowed_cookie(cookie):
+def _allowed_cookie(cookie, *, now=None):
     if (not isinstance(cookie, dict) or not isinstance(cookie.get('name'), str)
             or not isinstance(cookie.get('value'), str) or not cookie['name'] or not cookie['value']):
         return False
@@ -25,25 +26,37 @@ def _allowed_cookie(cookie):
         return False
     try:
         expiry = float(cookie.get('expires', -1))
-        return expiry < 0 or expiry > time.time()
+        return math.isfinite(expiry) and (expiry < 0 or expiry > (time.time() if now is None else now))
     except (TypeError, ValueError):
         return False
 
 
-def load_cookies():
+def _stored_cookies():
     try:
         value = json.loads(_path().read_text(encoding='utf-8'))
         cookies = value.get('cookies') if isinstance(value, dict) and value.get('verified') is True else None
-        return [cookie for cookie in cookies if _allowed_cookie(cookie)] if isinstance(cookies, list) else []
+        return cookies if isinstance(cookies, list) else []
     except (OSError, ValueError, TypeError):
         return []
 
 
+def load_cookies():
+    return [cookie for cookie in _stored_cookies() if _allowed_cookie(cookie)]
+
+
 def auth_status():
-    cookies = load_cookies()
+    stored = _stored_cookies()
+    now = time.time()
+    cookies = [cookie for cookie in stored if _allowed_cookie(cookie, now=now)]
     saved = any(cookie['name'] == 'SUB' for cookie in cookies)
-    return {'logged_in': saved, 'saved': saved, 'cookie_count': len(cookies),
-            'message': '已保存用户主动登录的信息；平台有效性以实际扫描为准' if saved else '未保存微博登录信息；公开内容可先尝试扫描'}
+    expired = not saved and any(_allowed_cookie(c, now=0) and c['name'] == 'SUB' for c in stored)
+    message = '未保存微博登录信息，可先尝试扫描公开内容'
+    if saved:
+        message = '微博登录已保存，平台有效性以实际核验为准'
+    elif expired:
+        message = '微博登录已失效，请在设置中重新登录'
+    return {'logged_in': saved, 'saved': saved, 'expired': expired, 'cookie_count': len(cookies),
+            'message': message}
 
 
 def attach_cookies(context):
@@ -63,6 +76,15 @@ def _confirmed_login(payload):
     # /api/config exposes a boolean login flag. Its anonymous payload has no
     # uid/user fields; SUB also exists for visitors and is never proof by itself.
     return isinstance(data, dict) and data.get('login') is True
+
+
+def _confirmed_guest(payload):
+    # A verification or congestion response may also carry anonymous defaults.
+    if not isinstance(payload, dict) or payload.get('ok') != 1 or payload.get('errno') not in (None, 0, '0'):
+        return False
+    data = payload.get('data')
+    return (isinstance(data, dict) and data.get('login') is False
+            and not any(payload.get(key) for key in ('error', 'errmsg', 'msg', 'message')))
 
 
 def _login_url(payload):
